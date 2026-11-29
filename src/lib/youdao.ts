@@ -1,4 +1,5 @@
 import type { DictionaryMeaning, SpeechAccent } from '../domain/types'
+import { expressionKey } from './text'
 import { apiFetch } from './apiFetch'
 
 export const YOUDAO_API_BASE_URL = '/api/youdao/jsonapi'
@@ -291,17 +292,33 @@ function fillYoudaoContext(senses: YoudaoSense[], payload: UnknownRecord, query:
 }
 
 /** Parse Youdao jsonapi payload into sense + phonetic fields. */
+function exactWebPhraseSenses(payload: UnknownRecord, query: string): YoudaoSense[] {
+  const entries = isRecord(payload.web_trans) && payload.web_trans['web-translation']
+  if (!query.trim() || !Array.isArray(entries)) return []
+  const glosses = new Set<string>()
+  for (const entry of entries) {
+    if (!isRecord(entry) || typeof entry.key !== 'string' || expressionKey(entry.key) !== expressionKey(query) || !Array.isArray(entry.trans)) continue
+    for (const translation of entry.trans) {
+      const gloss = isRecord(translation) && typeof translation.value === 'string' && stripHtml(translation.value)
+      if (gloss && /[\p{Script=Han}]/u.test(gloss)) glosses.add(gloss)
+    }
+  }
+  return [...glosses].map(zhGloss => ({ partOfSpeech: 'expression', zhGloss }))
+}
+
 export function parseYoudaoPayload(payload: unknown, query = ''): YoudaoLookupResult {
   if (!isRecord(payload)) {
     return { word: query, senses: [] }
   }
 
-  const senses = parseExpandEcSenses(payload)
+  let senses = parseExpandEcSenses(payload)
+  if (!senses.length) senses = parseEcBasicSenses(payload)
+  if (!senses.length) senses = exactWebPhraseSenses(payload, query)
   const phonetics = readYoudaoPhonetics(payload)
 
   return {
     word: phonetics.word || query,
-    senses: fillYoudaoContext(senses.length > 0 ? senses : parseEcBasicSenses(payload), payload, query || phonetics.word || ''),
+    senses: fillYoudaoContext(senses, payload, query || phonetics.word || ''),
     ipaUk: phonetics.ipaUk,
     ipaUs: phonetics.ipaUs,
     phonetic: phonetics.phonetic,

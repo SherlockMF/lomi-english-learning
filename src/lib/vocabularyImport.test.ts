@@ -61,6 +61,18 @@ const dictionaryResult = {
 }
 
 describe('dictionary completion during import', () => {
+  it('fills known business phrases from the bundled glossary without a network lookup', async () => {
+    const lookup = vi.fn().mockRejectedValue(new Error('词典服务暂时异常'))
+    const row = { expression: 'merchant partnership', zhGloss: '商户合作' }
+    const prepared = await prepareVocabularyImportRow(row, lookup)
+    expect(lookup).not.toHaveBeenCalled()
+    expect(prepared.enrichmentFailed).toBe(false)
+    expect(prepared.result.meanings[0]).toMatchObject({ zhGloss: row.zhGloss, definition: expect.stringContaining('merchant'),
+      example: expect.stringContaining(row.expression) })
+    const otherSense = await prepareVocabularyImportRow({ ...row, zhGloss: '不同义项' }, lookup)
+    expect(otherSense.enrichmentFailed).toBe(true)
+  })
+
   it('archives every returned sense and trains the first bilingual sense for English-only rows', async () => {
     const lookup = vi.fn().mockResolvedValue(dictionaryResult)
     const prepared = await prepareVocabularyImportRow({ expression: 'interest', zhGloss: '' }, lookup)
@@ -81,11 +93,11 @@ describe('dictionary completion during import', () => {
 
   it('keeps bilingual input on lookup failure but does not invent translations for English-only failures', async () => {
     const lookup = vi.fn().mockRejectedValue(new Error('词典暂时离线'))
-    const prepared = await prepareVocabularyImportRow({ expression: 'site acquisition', zhGloss: '点位拓展' }, lookup)
+    const prepared = await prepareVocabularyImportRow({ expression: 'custom acquisition', zhGloss: '点位拓展' }, lookup)
     expect(prepared.result.meanings[0].zhGloss).toBe('点位拓展')
     expect(prepared.warning).toContain('词典暂时离线')
     expect(prepared.enrichmentFailed).toBe(true)
-    await expect(prepareVocabularyImportRow({ expression: 'site acquisition', zhGloss: '' }, lookup)).rejects.toThrow('词典暂时离线')
+    await expect(prepareVocabularyImportRow({ expression: 'custom acquisition', zhGloss: '' }, lookup)).rejects.toThrow('词典暂时离线')
   })
 
   it('does not mark a successful English-only dictionary response as a request failure', async () => {

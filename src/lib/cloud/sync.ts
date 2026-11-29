@@ -41,7 +41,7 @@ export function createCloudSync({ transport, onState, onApplied, isBusy }: SyncO
         // Queue entries prevent an incoming snapshot from replacing unsent local changes.
         await applyCloudChanges(changes, pulled.revision)
         if (changes.length) onApplied()
-        await ensureCloudDependencies()
+        if (await ensureCloudDependencies()) onApplied()
         state = await readCloudState()
         if (!state.queue.length) { status('synced', '已同步'); return }
         const attempts = await getAllReviewAttempts()
@@ -55,7 +55,8 @@ export function createCloudSync({ transport, onState, onApplied, isBusy }: SyncO
         })
         if (conflicts.length) { status('conflict', '检测到设备间修改冲突，双方内容均已保留。', conflicts); return }
         candidates.sort((a, b) => {
-          if ((a.data === null) !== (b.data === null)) return a.data === null ? -1 : 1
+          // Reparent live attempts before retiring their old tracks, including across 200-row batches.
+          if ((a.data === null) !== (b.data === null)) return a.data === null ? 1 : -1
           const direction = a.data === null ? -1 : 1
           return direction * (order[a.entry.collection] - order[b.entry.collection]) || a.entry.id.localeCompare(b.entry.id)
         })

@@ -365,7 +365,7 @@ describe('fixed daily target', () => {
 })
 
 describe('buildDailyPlan', () => {
-  it.each([false, true])('balances two ordinary words per day across five-day cycles, split sessions: %s', (splitSessions) => {
+  it.each([false, true])('balances two ordinary words per learning day across review breaks, split sessions: %s', (splitSessions) => {
     const categories = ['daily', 'business', 'finance', 'accounting'] as const
     const priority = Array.from({ length: 80 }, (_, i) => makeItem(`p-${i}`, 'daily', {
       listSlugs: ['daily', 'my-vocabulary'], vocabularyLevel: 'B1',
@@ -376,8 +376,17 @@ describe('buildDailyPlan', () => {
     const tracks = createInitialTracks(items, NOW)
     const attempts: ReviewAttempt[] = []
     const counts = [0, 0, 0, 0]
-    for (let day = 0; day < 10; day += 1) {
+    let newWordDays = 0
+    for (let day = 0; newWordDays < 10; day += 1) {
       const now = new Date(NOW.getTime() + day * 86_400_000)
+      if ((day + 1) % 4 === 0) {
+        const plan = buildDailyPlan({ items, tracks, attempts, settings: settings({ newItemsPerDay: 10 }), timeEntries: [], now })
+        expect(plan.newItemCount).toBe(0)
+        expect(plan.tasks).toHaveLength(30)
+        attempts.push(...plan.tasks.map((task, index) => makeAttempt(attempts.length + index, task.itemId, { reviewedAt: now.toISOString() })))
+        continue
+      }
+      newWordDays += 1
       let ordinaryToday = 0
       for (let session = 0; session < (splitSessions ? 2 : 1); session += 1) {
         const input = { items, tracks, attempts, settings: settings({ newItemsPerDay: 10, adaptiveDifficulty: false }), timeEntries: [], now }
@@ -401,7 +410,7 @@ describe('buildDailyPlan', () => {
         }
       }
       expect(ordinaryToday).toBe(2)
-      if ((day + 1) % 5 === 0) expect(counts).toEqual([4, 3, 2, 1].map((count) => count * (day + 1) / 5))
+      if (newWordDays % 5 === 0) expect(counts).toEqual([4, 3, 2, 1].map((count) => count * newWordDays / 5))
     }
   })
 
@@ -809,5 +818,49 @@ describe('requeueFailedTask', () => {
     expect(pending).toHaveLength(3)
     expect(result[2]).toMatchObject({ itemId: 'failed-item', retryCount: 1 })
     expect(result[2].id).toBe('failed:retry:1')
+  })
+})
+
+function onStudyDay(day: number, id: string, hour = 9) {
+  return makeAttempt(day * 24 + hour, id, { reviewedAt: new Date(2026, 7, day, hour).toISOString() })
+}
+
+describe('three learning days followed by a vocabulary review', () => {
+  const words = ['a', 'b', 'c', 'd', 'fresh'].map(id => makeItem(id))
+  const tracks = words.flatMap(word => word.id === 'fresh' ? createInitialTracks([word], NOW)
+    : (['receptive', 'productive'] as const).map(type => makeTrack(word.id, type, { due: '2027-01-01T00:00:00.000Z' })))
+  const history = [onStudyDay(1, 'a'), onStudyDay(1, 'a', 12), onStudyDay(3, 'b'), onStudyDay(5, 'c'), onStudyDay(5, 'd')]
+  function plan(day: number, attempts: ReviewAttempt[], items = words) {
+    return buildDailyPlan({ items, tracks, attempts, timeEntries: [], now: new Date(2026, 7, day, 18),
+      settings: settings({ newItemsPerDay: 1 }), newItemTarget: 10 })
+  }
+
+  it('counts only dates with vocabulary practice, and keeps the third day open for new words', () => {
+    expect(plan(4, history)).toMatchObject({ cycleDay: 3, newItemCount: 1 })
+    expect(plan(5, history)).toMatchObject({ cycleDay: 3, newItemCount: 1 })
+    const review = plan(9, history)
+    expect(review).toMatchObject({ cycleDay: 4, newItemCount: 0, remainingNewItems: 0, totalTasks: 4 })
+    expect(review.tasks.map(task => task.itemId).sort()).toEqual(['a', 'b', 'c', 'd'])
+    expect(review.tasks.every(task => !task.isNew)).toBe(true)
+  })
+
+  it('carries unfinished review across dates, then opens the next cycle on the next study day', () => {
+    const partial = [...history, onStudyDay(6, 'a'), onStudyDay(6, 'b')]
+    expect(plan(10, partial).tasks.map(task => task.itemId).sort()).toEqual(['c', 'd'])
+    const completed = [...partial, onStudyDay(10, 'c'), onStudyDay(10, 'd', 10)]
+    expect(plan(10, completed)).toMatchObject({ cycleDay: 4, totalTasks: 0, remainingNewItems: 0 })
+    expect(plan(14, completed)).toMatchObject({ cycleDay: 1, newItemCount: 1 })
+  })
+
+  it('finishes a review if its last pending word is marked known today and starts fresh on another day', () => {
+    const attempts = [...history, onStudyDay(6, 'a'), onStudyDay(6, 'b'), onStudyDay(6, 'c')]
+    const items = words.map(word => word.id === 'd' ? { ...word, knownAt: new Date(2026, 7, 9, 8).toISOString() } : word)
+    expect(plan(9, attempts, items)).toMatchObject({ cycleDay: 4, newItemCount: 0, totalTasks: 0 })
+    expect(plan(10, attempts, items)).toMatchObject({ cycleDay: 1, newItemCount: 1 })
+  })
+
+  it('keeps old schedules with later first introductions out of overdue historical cycles', () => {
+    const legacy = [...history, onStudyDay(6, 'older-legacy-new')]
+    expect(plan(8, legacy)).toMatchObject({ cycleDay: 2, newItemCount: 1 })
   })
 })

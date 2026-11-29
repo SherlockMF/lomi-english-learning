@@ -1,6 +1,8 @@
 import type { DictionaryMeaning, DictionaryResult, ListSlug, SystemListSlug, VocabularyItem, Word, WordListItem } from '../domain/types'
 import { ALL_VOCABULARY_LISTS, LIST_IDS } from '../data/vocabularyLists'
 import { getDatabaseSession, hydrateWords, normalizeUserSettings, type UserDataSnapshot } from './db'
+import type { ImportCategory, VocabularyImportRow } from './vocabularyImport'
+import { normalizePartOfSpeech } from './youdao'
 import { createInitialTracks } from './scheduler'
 import { createSerialQueue } from './serialQueue'
 import { inferCategoryFromDictionary } from './inferCategory'
@@ -42,7 +44,8 @@ function sameDefinition(word: Word, meaning: DictionaryMeaning) {
 }
 
 function matchesMeaning(word: Word, meaning: DictionaryMeaning, allowGlossFallback: boolean) {
-  if (word.senseKey === dictionarySenseKey(meaning)) return true
+  const key = dictionarySenseKey(meaning)
+  if (word.senseKey === key || word.mergedSenseKeys?.includes(key)) return true
   const gloss = expressionKey(meaning.zhGloss ?? '')
   const matchesGloss = [word.zhGloss, ...word.acceptedZhAnswers].some((answer) => expressionKey(answer) === gloss)
   if (word.senseKey.startsWith('dictionary:')) {
@@ -115,6 +118,7 @@ function planDictionarySenses(
   preserveExistingTraining = false,
   preserveExistingTrainingIds?: ReadonlySet<string>,
   edits: DictionarySenseEdit[] = [],
+  importTargetIds?: ReadonlyMap<number, string>,
 ) {
   const key = expressionKey(result.word)
   if (!key) throw new Error('词典没有返回有效的英文表达。')
@@ -150,8 +154,8 @@ function planDictionarySenses(
       ? JSON.stringify([meaning.partOfSpeech, meaning.zhGloss, meaning.definition, meaning.example, meaning.exampleZh,
         meaning.collocations ?? [], meaning.synonyms, meaning.antonyms ?? []]) : undefined
     const equivalentId = providerContent ? equivalentProviderWords.get(providerContent) : undefined
-    let word = existing.find((candidate) => candidate.id === equivalentId)
-      ?? existing.find((candidate) => candidate.senseKey === sourceKey)
+    let word = existing.find((candidate) => candidate.id === (importTargetIds?.get(index) ?? equivalentId))
+      ?? existing.find((candidate) => candidate.senseKey === sourceKey || candidate.mergedSenseKeys?.includes(sourceKey))
       ?? available.find((candidate) => sameDefinition(candidate, match) && matchesMeaning(candidate, match, false))
       ?? available.find((candidate) => matchesMeaning(candidate, match, glossSources.get(glossKey)?.size === 1
         && !result.meanings.some((other) => dictionarySenseKey(other) !== sourceKey
@@ -197,8 +201,9 @@ function planDictionarySenses(
         existing[existing.findIndex((candidate) => candidate.id === correctedId)] = word
         words.set(word.id, word)
       }
-      if (sourceKey.startsWith('dictionary:youdao:') && word.senseKey !== sourceKey && !assignedKeys.has(word.id)) {
-        word = { ...word, senseKey: sourceKey, updatedAt: now }
+      if (sourceKey.startsWith('dictionary:youdao:') && word.senseKey !== sourceKey && !word.mergedSenseKeys?.includes(sourceKey) && !assignedKeys.has(word.id)) {
+        word = { ...word, senseKey: sourceKey, updatedAt: now,
+          ...(word.mergedSenseKeys && { mergedSenseKeys: uniqueStrings([...word.mergedSenseKeys, word.senseKey]) }) }
         const migratedId = word.id
         existing[existing.findIndex((candidate) => candidate.id === migratedId)] = word
         words.set(word.id, word)
@@ -206,9 +211,15 @@ function planDictionarySenses(
       // Fill missing source data without replacing an edited definition or review history.
       const gloss = meaning.zhGloss?.trim() ?? ''
       const example = meaning.example?.trim()
-      if ((!word.zhGloss && gloss) || (!word.enDefinition && meaning.definition.trim())
+      const importing = importTargetIds?.has(index)
+      const fillPos = importing && word.partOfSpeech === 'expression' && !word.contentEdited && meaning.partOfSpeech !== 'expression'
+      const fillAudio = importing && ((!word.ipaUk && result.ipaUk) || (!word.ipaUs && result.ipaUs)
+        || (!word.audioUk && result.audioUk) || (!word.audioUs && result.audioUs))
+      if (fillPos || fillAudio || (!word.zhGloss && gloss) || (!word.enDefinition && meaning.definition.trim())
         || (!word.examples.length && example) || (!word.collocations.length && meaning.collocations?.length)) {
-        word = { ...word, zhGloss: word.zhGloss || gloss,
+        word = { ...word, zhGloss: word.zhGloss || gloss, partOfSpeech: fillPos ? meaning.partOfSpeech : word.partOfSpeech,
+          ...(fillAudio && { ipaUk: word.ipaUk || result.ipaUk, ipaUs: word.ipaUs || result.ipaUs,
+            audioUk: word.audioUk || result.audioUk, audioUs: word.audioUs || result.audioUs }),
           acceptedZhAnswers: word.zhGloss || !gloss ? word.acceptedZhAnswers : [...new Set([...word.acceptedZhAnswers, gloss])],
           enDefinition: word.enDefinition || meaning.definition.trim(),
           examples: word.examples.length || !example ? word.examples : [{ en: example, zh: meaning.exampleZh?.trim() ?? '' }],
@@ -250,13 +261,77 @@ function planDictionarySenses(
   return { words: [...words.values()], memberships, added: newWords.length, activated: activatedIds.size, total: result.meanings.length }
 }
 
+// Commit all supplied bilingual senses before optional dictionary requests start.
+export async function savePastedVocabulary(rows: VocabularyImportRow[], category: ImportCategory, retry: boolean) {
+  const database = getDatabaseSession()
+  return enqueueSave(async () => {
+    const tx = await database.transaction(['words', 'wordListItems', 'tracks'], 'readwrite')
+    const words = tx.objectStore('words')
+    const existing = await words.getAll()
+    const byExpression = new Map<string, Word[]>()
+    for (const word of existing) {
+      const key = expressionKey(word.expression)
+      const bucket = byExpression.get(key)
+      if (bucket) bucket.push(word)
+      else byExpression.set(key, [word])
+    }
+    const existingIds = new Set(existing.map(word => word.id))
+    const additions: Word[] = []
+    const memberships: WordListItem[] = []
+    const pending: { row: VocabularyImportRow; savedId?: string }[] = []
+    const incompleteExisting: VocabularyImportRow[] = []
+    let skipped = 0
+    const seen = new Set<string>()
+    for (const row of rows) {
+      const key = expressionKey(row.expression)
+      const identity = JSON.stringify([key, expressionKey(row.zhGloss), normalizePartOfSpeech(row.partOfSpeech || ''),
+        expressionKey(row.enDefinition || ''), row.category ?? category])
+      if (seen.has(identity)) { skipped++; continue }
+      seen.add(identity)
+      const candidates = byExpression.get(key) ?? []
+      const meaning = { partOfSpeech: row.partOfSpeech || 'expression', zhGloss: row.zhGloss, definition: row.enDefinition || '',
+        example: row.exampleEn, exampleZh: row.exampleZh, synonyms: [] }
+      const pastedSense = dictionarySenseKey(meaning)
+      const found = candidates.find(word => word.mergedSenseKeys?.includes(pastedSense)) ?? candidates.find(word => Boolean(word.zhGloss)
+        && (!row.zhGloss || [word.zhGloss, ...word.acceptedZhAnswers].some(gloss => expressionKey(gloss) === expressionKey(row.zhGloss)))
+        && (!row.partOfSpeech || normalizePartOfSpeech(row.partOfSpeech) === normalizePartOfSpeech(word.partOfSpeech))
+        && (!row.enDefinition || expressionKey(row.enDefinition) === expressionKey(word.enDefinition)))
+      if (found) {
+        skipped++
+        if (retry) pending.push({ row, savedId: found.id })
+        else if (existingIds.has(found.id) && !found.enDefinition && !found.examples.length) incompleteExisting.push(row)
+        continue
+      }
+      if (!row.zhGloss) { pending.push({ row }); continue }
+      const now = new Date().toISOString()
+      const result = { query: row.expression, word: row.expression, fetchedAt: now, meanings: [meaning] }
+      const planned = planDictionarySenses(result, [0], row.category ?? category, undefined, { words: [], memberships: [] })
+      const word = planned.words[0]
+      // A previously edited sense may retain its deterministic ID. Never overwrite its edits.
+      if (existingIds.has(word.id)) { skipped++; continue }
+      candidates.push(word)
+      byExpression.set(key, candidates)
+      additions.push(word)
+      memberships.push(...planned.memberships)
+      if (!row.enDefinition || !row.exampleEn) pending.push({ row, savedId: word.id })
+    }
+    await Promise.all([
+      ...additions.map(word => words.put(word)),
+      ...memberships.map(membership => tx.objectStore('wordListItems').put(membership)),
+      ...createInitialTracks(additions).map(track => tx.objectStore('tracks').put(track)),
+      tx.done,
+    ])
+    return { pending, skipped, incompleteExisting, added: additions.length, existingIds, byExpression }
+  })
+}
+
 /** Archive the source's senses; activate only an explicit selection, preserving old progress. */
 export function saveDictionarySenses(
   result: DictionaryResult,
   selectedIndices: number[],
   category: SystemListSlug | 'other' | 'auto',
   scenarioNote?: string,
-  options?: { preserveExistingTraining?: boolean; preserveExistingTrainingIds?: ReadonlySet<string>; edits?: DictionarySenseEdit[] },
+  options?: { preserveExistingTraining?: boolean; preserveExistingTrainingIds?: ReadonlySet<string>; edits?: DictionarySenseEdit[]; importWords?: readonly Word[]; savedId?: string },
 ) {
   const database = getDatabaseSession()
   return enqueueSave(async () => {
@@ -265,12 +340,38 @@ export function saveDictionarySenses(
     const memberships = transaction.objectStore('wordListItems')
     const tracks = transaction.objectStore('tracks')
     async function save() {
-      const [existingWords, existingMemberships, existingTracks] = await Promise.all([
-        words.getAll(), memberships.getAll(), tracks.getAll(),
+      const priorIdList = options?.importWords
+      const relevantWords = priorIdList && await Promise.all([
+        words.index('by-lemma').getAll(expressionKey(result.word)), ...priorIdList.map(word => words.get(word.id)),
       ])
+      const existingWords = relevantWords ? [...new Map(relevantWords.flat().filter((word): word is Word => !!word)
+        .map(word => [word.id, word])).values()] : await words.getAll()
+      const [existingMemberships, existingTracks] = await Promise.all(priorIdList ? [
+        Promise.all(existingWords.map(word => memberships.index('by-word').getAll(word.id))).then(lists => lists.flat()),
+        Promise.all(existingWords.map(word => tracks.index('by-item').getAll(word.id))).then(lists => lists.flat()),
+      ] as const : [memberships.getAll(), tracks.getAll()] as const)
+      if (options?.savedId) {
+        const target = existingWords.find(word => word.id === options.savedId)
+        const original = priorIdList?.find(word => word.id === options.savedId)
+        if (!target || !original || target.expression !== original.expression || target.zhGloss !== original.zhGloss
+          || (target.contentEdited && target.updatedAt !== original.updatedAt)) return { added: 0, activated: 0, total: 0, changed: false }
+      }
+      const importTargetIds = new Map<number, string>()
+      if (priorIdList) {
+        // Keep each provisional card's identity. Enrichment may discover a more precise POS.
+        result.meanings.forEach((meaning, index) => {
+          const gloss = expressionKey(meaning.zhGloss || '')
+          const candidates = existingWords.filter(word => gloss && expressionKey(word.zhGloss) === gloss
+            && (word.partOfSpeech === 'expression' || normalizePartOfSpeech(word.partOfSpeech) === normalizePartOfSpeech(meaning.partOfSpeech))
+            && (!word.enDefinition || expressionKey(word.enDefinition) === expressionKey(meaning.definition)))
+          const target = selectedIndices.includes(index) && options?.savedId ? existingWords.find(word => word.id === options.savedId)
+            : candidates.length === 1 && result.meanings.filter(m => expressionKey(m.zhGloss || '') === gloss).length === 1 ? candidates[0] : undefined
+          if (target && expressionKey(target.expression) === expressionKey(result.word)) importTargetIds.set(index, target.id)
+        })
+      }
       const planned = planDictionarySenses(result, selectedIndices, category, scenarioNote,
         { words: existingWords, memberships: existingMemberships },
-        options?.preserveExistingTraining, options?.preserveExistingTrainingIds, options?.edits)
+        options?.preserveExistingTraining, options?.preserveExistingTrainingIds, options?.edits, importTargetIds)
       if (planned.words.length || planned.memberships.length) {
         const trackKeys = new Set(existingTracks.map(track => `${track.itemId}:${track.type}`))
         const newTracks = createInitialTracks(planned.words).filter(track => !trackKeys.has(`${track.itemId}:${track.type}`))
@@ -280,7 +381,7 @@ export function saveDictionarySenses(
           ...newTracks.map(track => tracks.put(track)),
         ])
       }
-      return { added: planned.added, activated: planned.activated, total: planned.total }
+      return { added: planned.added, activated: planned.activated, total: planned.total, changed: Boolean(planned.words.length || planned.memberships.length) }
     }
     const [summary] = await Promise.all([save(), transaction.done])
     return summary

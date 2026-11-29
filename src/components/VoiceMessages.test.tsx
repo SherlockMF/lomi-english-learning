@@ -9,11 +9,11 @@ import { Blob as NodeBlob } from 'node:buffer'
 import { clearVoiceHistory, listVoiceHistory, readVoiceHistory } from '../lib/voice/history'
 import { VoicePractice } from './VoicePractice'
 
-const mocks = vi.hoisted(() => ({ start: vi.fn(), send: vi.fn(), end: vi.fn(), prepare: vi.fn(), closeAudio: vi.fn(), record: vi.fn(), finish: vi.fn(), cancel: vi.fn(), createUrl: vi.fn(), revokeUrl: vi.fn() }))
+const mocks = vi.hoisted(() => ({ start: vi.fn(), openTopic: vi.fn(), send: vi.fn(), end: vi.fn(), prepare: vi.fn(), closeAudio: vi.fn(), record: vi.fn(), finish: vi.fn(), cancel: vi.fn(), createUrl: vi.fn(), revokeUrl: vi.fn() }))
 vi.mock('../lib/voice/config', () => ({ useVoiceConfig: () => ({ config: { configured: true }, error: '', reload: vi.fn() }) }))
 vi.mock('../lib/voice/messages', async (original) => {
   const actual = await original<typeof import('../lib/voice/messages')>()
-  return { ...actual, VoiceMessageSession: class { start = mocks.start; send = mocks.send; end = mocks.end } }
+  return { ...actual, VoiceMessageSession: class { start = mocks.start; openTopic = mocks.openTopic; send = mocks.send; end = mocks.end } }
 })
 vi.mock('../lib/voice/audio', async (original) => {
   const actual = await original<typeof import('../lib/voice/audio')>()
@@ -22,6 +22,7 @@ vi.mock('../lib/voice/audio', async (original) => {
 beforeEach(() => {
   vi.clearAllMocks()
   mocks.start.mockResolvedValue(undefined); mocks.record.mockResolvedValue(undefined)
+  mocks.openTopic.mockResolvedValue({ id: 'opening', userText: '', text: 'What do you usually eat for breakfast?', audio: 'AAAAAA==', sampleRate: 24000, usage: {} })
   mocks.closeAudio.mockResolvedValue(undefined)
   mocks.prepare.mockReturnValue({ context: { close: mocks.closeAudio }, ready: Promise.resolve() })
   mocks.finish.mockResolvedValue(new Uint8Array(32000))
@@ -46,6 +47,15 @@ async function record(user: ReturnType<typeof userEvent.setup>) {
   await user.click(await screen.findByRole('button', { name: '结束录音并发送' }))
 }
 describe('VoiceMessages', () => {
+  it('plays an AI question before recording and never repeats it on reconnect', async () => {
+    const { user } = await open()
+    expect(await screen.findByText('What do you usually eat for breakfast?')).toBeInTheDocument()
+    expect(mocks.record).not.toHaveBeenCalled()
+    mocks.send.mockRejectedValueOnce(new VoiceMessageError('Session ended.', true))
+    await record(user)
+    await user.click(await screen.findByRole('button', { name: '重试发送' }))
+    expect(mocks.openTopic).toHaveBeenCalledTimes(1)
+  })
   it('prepares audio before the session is ready and records on pointer down', async () => {
     let connect!: () => void
     mocks.start.mockImplementationOnce(() => new Promise<void>((resolve) => { connect = resolve }))
@@ -92,14 +102,14 @@ describe('VoiceMessages', () => {
       const records = await listVoiceHistory()
       expect(records).toHaveLength(1)
       const saved = await readVoiceHistory(records[0].id)
-      expect(saved?.turns).toHaveLength(2)
+      expect(saved?.turns.map(turn => turn.role)).toEqual(['assistant', 'user', 'assistant'])
       expect(saved?.turns.every(turn => turn.audio && turn.audio.size > 0)).toBe(true)
     })
     view.unmount()
     render(<VoicePractice items={[]} accent="uk" />)
     await user.click(await screen.findByRole('button', { name: /回看练习/ }))
     expect(await screen.findByRole('button', { name: /播放你的/ })).toBeEnabled()
-    expect(screen.getByRole('button', { name: /播放AI 的/ })).toBeEnabled()
+    expect(screen.getAllByRole('button', { name: /播放AI 的/ })).toHaveLength(2)
     expect(screen.getByText('A coffee, please.')).toBeInTheDocument()
     expect(mocks.start).toHaveBeenCalledTimes(1)
     expect(mocks.send).toHaveBeenCalledTimes(1)
@@ -114,8 +124,19 @@ describe('VoiceMessages', () => {
     await record(user)
     expect(mocks.send).toHaveBeenCalledTimes(1)
   })
+  it('can add a fourth practice word and continue searching', async () => {
+    const items = ['one', 'two', 'three', 'four'].map((expression) => ({ id: expression, expression, zhGloss: expression, status: 'active' })) as VocabularyItem[]
+    const onSelection = vi.fn()
+    render(<VoiceMessages items={items} accent="uk" selection={{ ...DEFAULT_VOICE_SELECTION, selectedIds: ['one', 'two', 'three'] }} onSelection={onSelection} onBack={vi.fn()} />)
+    const user = userEvent.setup()
+    const search = screen.getByRole('textbox', { name: /带上想练的词/ })
+    await user.type(search, 'four')
+    await user.click(screen.getByRole('button', { name: /four/ }))
+    expect(onSelection).toHaveBeenCalledWith(expect.objectContaining({ selectedIds: ['one', 'two', 'three', 'four'] }))
+    expect(search).toBeEnabled()
+  })
   it('keeps the scene when reconnecting and bounds Chinese history to the gateway body limit', async () => {
-    const items: VocabularyItem[] = [0, 1, 2].map((id) => ({
+    const items: VocabularyItem[] = Array.from({ length: 150 }, (_, id) => ({
       id: `word-${id}`, expression: `word ${id}`, lemma: 'word', senseKey: `test-${id}`, zhGloss: '词义'.repeat(100), enDefinition: '', partOfSpeech: 'noun',
       acceptedZhAnswers: [], acceptedEnVariants: [], examples: [], collocations: [], source: 'custom', priority: 1, status: 'active', usagePrompts: [],
       createdAt: '', updatedAt: '', listSlugs: ['daily'], category: 'daily',
@@ -127,6 +148,8 @@ describe('VoiceMessages', () => {
     await user.click(screen.getByRole('button', { name: '改为点击录音' }))
     mocks.send.mockImplementation(async (id) => ({ id, userText: '我'.repeat(250), text: '你'.repeat(250), audio: 'AAAAAA==', usage: {}, sampleRate: 24000 }))
     for (let turn = 0; turn < 3; turn++) await record(user)
+    expect(mocks.send.mock.calls[0][2]).toContain('word ')
+    expect(mocks.send.mock.calls[0][2]).not.toEqual(mocks.start.mock.calls[0][0])
     mocks.send.mockRejectedValueOnce(new VoiceMessageError('Session ended.', true))
     await record(user)
     await user.click(await screen.findByRole('button', { name: '重试发送' }))
@@ -158,7 +181,7 @@ describe('VoiceMessages', () => {
     expect(mocks.record).not.toHaveBeenCalled()
     await record(user)
     expect(await screen.findByRole('button', { name: /播放你的 1 秒语音/ })).toBeEnabled()
-    expect(screen.getByRole('button', { name: /播放AI 的 1 秒语音/ })).toBeEnabled()
+    expect(screen.getAllByRole('button', { name: /播放AI 的 1 秒语音/ })).toHaveLength(2)
     expect(screen.getByText('A coffee, please.')).toBeInTheDocument()
     expect(mocks.send).toHaveBeenCalledTimes(1)
     expect(screen.getByRole('button', { name: '生成本次练习反馈' })).toBeDisabled()
@@ -168,7 +191,7 @@ describe('VoiceMessages', () => {
     expect(mocks.revokeUrl).not.toHaveBeenCalled()
     expect(screen.getByRole('button', { name: '生成本次练习反馈' })).toBeEnabled()
     view.unmount()
-    expect(mocks.revokeUrl).toHaveBeenCalledTimes(2)
+    expect(mocks.revokeUrl).toHaveBeenCalledTimes(3)
   })
   it('cancels locally without sending any audio and stops a pending permission request on end', async () => {
     const { user } = await open()

@@ -54,6 +54,18 @@ async function post(base: string, path: string, body: unknown) {
 }
 
 describe('voice message gateway', () => {
+  it('opens once in the same session, without a learner recording or transcript', async () => {
+    const base = await serve()
+    const session = await (await post(base, '/api/voice/messages', { instructions: 'Practice English.' })).json()
+    const path = `/api/voice/messages/${session.id}/turns`
+    const opening = await post(base, path, { id: 'opening', opening: true })
+    expect(opening.status).toBe(200)
+    const result = await opening.json()
+    expect(result).toMatchObject({ id: 'opening', text: 'Of course.', userText: '' })
+    expect(result.audio).toBeTruthy()
+    expect(await (await post(base, path, { id: 'opening', opening: true })).json()).toEqual(result)
+    expect(events.filter((event) => event.type === 'response.create')).toHaveLength(1)
+  })
   it('keeps a message session usable beyond five minutes, including a long gap between messages', async () => {
     const base = await serve()
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
@@ -100,7 +112,7 @@ describe('voice message gateway', () => {
     expect((await post(base, path, null)).status).toBe(400)
     expect((await post(base, path, { id: 'short', audio: Buffer.alloc(31998).toString('base64') })).status).toBe(400)
     expect((await post(base, path, { id: 'oversized', audio: 'A'.repeat(2600000) })).status).toBe(413)
-    expect((await post(base, path, { id: 'full-minute', audio: Buffer.alloc(1920000).toString('base64') })).status).toBe(200)
+    expect((await post(base, path, { id: 'full-minute', instructions: 'Practice English. '.repeat(300), audio: Buffer.alloc(1920000).toString('base64') })).status).toBe(200)
     expect(events.filter((event) => event.type === 'response.create')).toHaveLength(1)
   })
   it('releases a disconnected upstream and allows a new session without exposing provider errors', async () => {

@@ -312,3 +312,12 @@ describe('Youdao dictionary voice URLs', () => {
     ])
   })
 })
+
+it('uses exact phrase translations for business expressions without a dictionary entry', () => {
+  const payload = { web_trans: { 'web-translation': [
+    { key: 'merchant portal help', trans: [{ value: '商家帮助中心' }] },
+    { key: 'Merchant Portal', trans: [{ value: '商户门户' }, { value: '商户门户' }] },
+  ] } }
+  expect(parseYoudaoPayload(payload, 'merchant portal').senses).toEqual([{ partOfSpeech: 'expression', zhGloss: '商户门户' }])
+  expect(parseYoudaoPayload(payload, 'merchant').senses).toEqual([])
+})

@@ -207,7 +207,7 @@ function responseError(response: Response): DictionaryLookupError {
   if (response.status >= 500) {
     return new DictionaryLookupError(
       'server',
-      '词典服务暂时异常，请稍后重试；这不代表词条拼写有误。',
+      `词典接口返回 HTTP ${response.status}，稍后可重试补全。`,
       response.status,
     )
   }

@@ -8,6 +8,7 @@ import type { LearningEvidence } from '../lib/learningEvidence'
 import { splitListValues } from '../lib/text'
 import { useEscapeToClose } from '../lib/useEscapeToClose'
 import { useFocusTrap } from '../lib/useFocusTrap'
+import { VocabularyDuplicates } from './VocabularyDuplicates'
 import { WordEntryDialog } from './WordEntryDialog'
 import { StudyCategoryPicker } from './StudyCategoryPicker'
 import { Icon } from './Icon'
@@ -20,6 +21,7 @@ type VocabularyEditPatch = Pick<
 > & { category: EditCategory; scenarioNote?: string; vocabularyLevel?: VocabularyLevel; expectedWord?: VocabularyItem }
 
 interface LibraryViewProps {
+  onMergeDuplicates?: (keep: VocabularyItem, copy: VocabularyItem) => Promise<void>
   onRequestLogin?: () => void
   items: VocabularyItem[]
   activeCategories: readonly SystemListSlug[]
@@ -60,6 +62,7 @@ export function LibraryView({
   onAddToMyVocabulary,
   onRemoveFromMyVocabulary,
   onCompleteSenses,
+  onMergeDuplicates,
   onRequestLogin,
 }: LibraryViewProps) {
   const [query, setQuery] = useState('')
@@ -187,6 +190,8 @@ export function LibraryView({
         )}
         {categoriesSaved && <p className="form-note" role="status">学习词库已更新。</p>}
       </section>
+
+      {onMergeDuplicates && <VocabularyDuplicates items={items} evidence={evidenceByItemId} onMerge={onMergeDuplicates} />}
 
       <section className="library-tools" aria-label="词库筛选">
         <div className="input-with-icon library-search">

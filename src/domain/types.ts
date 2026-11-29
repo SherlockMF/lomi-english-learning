@@ -57,6 +57,10 @@ export interface Word {
   expression: string
   lemma: string
   senseKey: string
+  /** Other source senses explicitly merged into this word by the learner. */
+  mergedSenseKeys?: string[]
+  /** Retired IDs used to attach reviews arriving from another device after a merge. */
+  mergedWordIds?: string[]
   zhGloss: string
   enDefinition: string
   partOfSpeech: string

@@ -1,4 +1,5 @@
-import { voiceInstructions, type VoiceOptions } from './scenarios'
+import { prepareOpeningCue } from './openingCue'
+import { voiceInstructionBatches, type VoiceOptions } from './scenarios'
 import { asRecord, createTranscriptReducer, type VoiceTurn } from './transcript'
 import { monitorMicrophone } from './audio'
 import { apiFetch } from '../apiFetch'
@@ -53,6 +54,11 @@ export class VoiceSession {
   private initialVAD = '未返回'
   private useDefaultVAD = false
   private acknowledged = false
+  private opening?: ReturnType<typeof prepareOpeningCue>
+  private openingSenderReady: Promise<unknown> = Promise.resolve()
+  private readonly cueItems = new Set<string>()
+  private readonly instructions: string[]
+  private batchIndex = 0
   private startedAt = 0
   private accumulatedMs = 0
   private microphoneEpoch = 0
@@ -70,6 +76,7 @@ export class VoiceSession {
 
   constructor(options: VoiceOptions & { audio: HTMLAudioElement; onChange: (state: VoiceSnapshot) => void; onLevel?: (level: number) => void }) {
     this.options = options
+    this.instructions = voiceInstructionBatches(options)
   }
 
   private update(patch: Partial<VoiceSnapshot>) {
@@ -99,6 +106,7 @@ export class VoiceSession {
       if (!navigator.mediaDevices?.getUserMedia || typeof RTCPeerConnection === 'undefined') {
         throw new Error('当前浏览器不支持语音连接。请使用 HTTPS 或 localhost 下的最新版浏览器。')
       }
+      this.opening = prepareOpeningCue(this.controller.signal)
       const media = navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false })
         .then((stream) => {
           if (this.closed) stream.getTracks().forEach((track) => track.stop())
@@ -184,8 +192,10 @@ export class VoiceSession {
         this.channel = channel
         this.configured = true
         this.configureSession()
-        void this.wait(Promise.all(this.senders.map(({ sender, track }) => sender.replaceTrack(track))))
-          .catch(() => { if (!this.closed) this.finish('error', '无法恢复麦克风音频发送，请重新开始。') })
+        if (!this.opening) return
+        const track = this.opening.track
+        this.openingSenderReady = this.wait(Promise.all(this.senders.map(({ sender }) => sender.replaceTrack(track))))
+        void this.openingSenderReady.catch(() => { if (!this.closed) this.finish('error', '无法连接开场音轨，请重新开始。') })
       }
       if (channel !== this.channel && event.type !== 'error') return
       this.handleEvent(event)
@@ -199,7 +209,7 @@ export class VoiceSession {
     this.send({ type: 'session.update', session: {
       modalities: ['text', 'audio'],
       audio: { output: { voice: 'Tina' } },
-      instructions: voiceInstructions(this.options),
+      instructions: this.instructions[this.batchIndex],
       input_audio_transcription: { model: 'qwen3-asr-flash-realtime' },
       enable_search: false, max_tokens: 512,
       ...(this.useDefaultVAD ? {} : { turn_detection: { type: 'server_vad', silence_duration_ms: TURN_END_SILENCE_MS } }),
@@ -249,17 +259,21 @@ export class VoiceSession {
       this.acknowledged = true
       clearTimeout(this.timeout)
       this.startedAt = this.activityAt = Date.now()
-      this.stream?.getAudioTracks().forEach((track) => { track.enabled = !this.snapshot.muted })
-      this.update({ phase: 'ready', notice: this.useDefaultVAD ? '语音服务未接受较长的停顿，已恢复默认断句。' : '' })
+      this.startOpening()
       this.interval = setInterval(() => {
         if (this.suspended) return
         this.update({ elapsedSeconds: Math.floor((this.accumulatedMs + Date.now() - this.startedAt) / 1000) })
         if (Date.now() - this.activityAt >= 120_000) this.pause('长时间没有交流，已自动暂停。点击继续对话即可接着聊。')
       }, 500)
-      // WebRTC rejects response.create before the first user input. Let VAD
-      // start the first reply after the learner speaks.
     }
     if (!this.acknowledged) return
+    const itemId = typeof event.item_id === 'string' ? event.item_id : undefined
+    if (this.opening && ['input_audio_buffer.speech_started', 'input_audio_buffer.speech_stopped', 'input_audio_buffer.committed'].includes(String(event.type))) {
+      if (itemId) this.cueItems.add(itemId)
+      if (event.type === 'input_audio_buffer.speech_stopped') this.pendingReplies.push(this.suspended)
+      return
+    }
+    if (String(event.type).startsWith('conversation.item.input_audio_transcription.') && (this.opening || (itemId && this.cueItems.has(itemId)))) return
     const discardPending = event.type === 'response.created' ? this.pendingReplies.shift() : false
     if ((this.suspended || discardPending) && event.type === 'response.created') {
       const response = asRecord(event.response)
@@ -283,11 +297,19 @@ export class VoiceSession {
       this.pendingReplies.push(false)
       this.update({ phase: 'thinking' })
     } else if (event.type === 'response.created') {
+      if (this.opening) {
+        clearTimeout(this.timeout)
+        this.opening.close()
+        this.opening = undefined
+        void this.wait(Promise.all(this.senders.map(({ sender, track }) => sender.replaceTrack(track))))
+          .catch(() => { if (!this.closed) this.finish('error', '无法恢复麦克风，请重新开始。') })
+        this.setMuted(this.snapshot.muted)
+      }
       this.activityAt = Date.now()
       this.activeResponse = true
       const response = asRecord(event.response)
       this.activeResponseId = typeof response.id === 'string' ? response.id : undefined
-      this.update({ phase: 'speaking' })
+      this.update({ phase: 'speaking', notice: '' })
       void this.enableAudio()
     } else if (event.type === 'response.done') {
       this.activityAt = Date.now()
@@ -302,6 +324,10 @@ export class VoiceSession {
       if (current && response.status === 'failed') { this.finish('error', 'AI 回复失败，字幕已保留，请手动重新开始。'); return }
       if (typeof response.id === 'string' && !this.responses.has(response.id)) {
         this.responses.add(response.id)
+        if (this.instructions.length > 1 && current && !this.suspended && !discarded && this.helpState === 'idle' && response.status === 'completed') {
+          this.batchIndex = (this.batchIndex + 1) % this.instructions.length
+          this.restoreInstructions()
+        }
         const usage = asRecord(response.usage)
         const input = asRecord(usage.input_tokens_details)
         const output = asRecord(usage.output_tokens_details)
@@ -317,8 +343,15 @@ export class VoiceSession {
     }
   }
 
+  private startOpening() {
+    if (!this.opening) return
+    this.update({ phase: 'thinking', notice: this.useDefaultVAD ? '已恢复默认断句，AI 正在准备开场问题…' : 'AI 正在准备开场问题…' })
+    this.timeout = setTimeout(() => this.finish('error', 'AI 开场超时，请重新开始对话。'), 30_000)
+    void this.opening.play(this.openingSenderReady).catch(() => { if (!this.closed && !this.suspended) this.finish('error', '无法播放开场提示，请重新开始对话。') })
+  }
+
   setMuted(muted: boolean) {
-    this.stream?.getAudioTracks().forEach((track) => { track.enabled = this.acknowledged && !muted && !this.closed && !this.suspended })
+    this.stream?.getAudioTracks().forEach((track) => { track.enabled = this.acknowledged && !this.opening && !muted && !this.closed && !this.suspended })
     this.update({ muted })
   }
 
@@ -343,6 +376,7 @@ export class VoiceSession {
     if (!this.suspended) this.accumulatedMs += Date.now() - this.startedAt
     // Keep a separate cancellation marker for each reply still waiting to start.
     this.pendingReplies = this.pendingReplies.map(() => true)
+    this.opening?.stop()
     this.microphoneEpoch++
     clearTimeout(this.timeout)
     this.stream?.getTracks().forEach((track) => { track.enabled = false; track.stop() })
@@ -379,7 +413,7 @@ export class VoiceSession {
       this.stream = stream
       const track = stream.getAudioTracks()[0]
       if (!track) throw new Error('没有找到可用的麦克风。')
-      await this.wait(Promise.all(this.senders.map(({ sender }) => sender.replaceTrack(track))))
+      await this.wait(Promise.all(this.senders.map(({ sender }) => sender.replaceTrack(this.opening?.track ?? track))))
       if (this.closed || epoch !== this.microphoneEpoch) return
       this.senders = this.senders.map(({ sender }) => ({ sender, track }))
       clearTimeout(this.timeout)
@@ -388,6 +422,7 @@ export class VoiceSession {
       this.options.audio.muted = false
       this.update({ phase: 'ready', notice: '' })
       this.setMuted(this.snapshot.muted)
+      if (this.opening) this.startOpening()
       if (this.options.onLevel) this.stopMeter = monitorMicrophone(stream, this.options.onLevel)
       void this.enableAudio()
     } catch {
@@ -398,7 +433,7 @@ export class VoiceSession {
   requestHelp(kind: 'slower' | 'chinese' | 'hint') {
     if (!this.acknowledged || this.closed || this.activeResponse || this.helpState !== 'idle' || this.snapshot.phase !== 'ready') return
     if (!this.snapshot.turns.some(turn => turn.role === 'assistant' && turn.text.trim())) {
-      this.update({ notice: '请先开口说一句英语，AI 回复后就可以使用这些帮助。' })
+      this.update({ notice: '等 AI 说完第一句后，即可使用这些帮助。' })
       return
     }
     const instruction = {
@@ -407,12 +442,12 @@ export class VoiceSession {
       hint: 'For your next reply, give a short English sentence starter to help the learner answer your last question. Do not provide a full answer.',
     }[kind]
     this.helpState = 'waiting'
-    this.send({ type: 'session.update', session: { instructions: `${voiceInstructions(this.options)}\n${instruction}` } })
+    this.send({ type: 'session.update', session: { instructions: `${this.instructions[this.batchIndex]}\n${instruction}` } })
   }
 
   private restoreInstructions() {
     this.helpState = 'restoring'
-    this.send({ type: 'session.update', session: { instructions: voiceInstructions(this.options) } })
+    this.send({ type: 'session.update', session: { instructions: this.instructions[this.batchIndex] } })
   }
 
   private onVisibility = () => {
@@ -428,6 +463,8 @@ export class VoiceSession {
     if (this.closed) return
     this.closed = true
     this.controller.abort()
+    this.opening?.close()
+    this.opening = undefined
     clearTimeout(this.timeout)
     clearInterval(this.interval)
     document.removeEventListener('visibilitychange', this.onVisibility)

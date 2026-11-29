@@ -36,6 +36,6 @@ export function VoiceMessageBubble({ message, autoPlay, disabled, onPlay, onErro
     <audio ref={audio} src={message.audioUrl} preload="metadata" onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)} />
     {message.status === 'sending' && <small role="status">已录入 · 正在发送并等待 AI 回复…</small>}
     {message.status === 'failed' && <div className="voice-message-failed"><small>发送失败 · 录音已保留，可回听</small>{onRetry && <button type="button" className="mini-text-button" onClick={onRetry}>重试发送</button>}</div>}
-    {message.text ? <details className="voice-message-text"><summary>查看文字</summary><p>{message.text}</p></details> : message.status === 'sent' && message.role === 'user' ? <small>未收到文字转写，反馈不会包含这条发言。</small> : null}
+    {message.text ? <details className="voice-message-text" open={message.id === 'opening-reply' || undefined}><summary>查看文字</summary><p>{message.text}</p></details> : message.status === 'sent' && message.role === 'user' ? <small>未收到文字转写，反馈不会包含这条发言。</small> : null}
   </div>
 }

@@ -22,7 +22,7 @@ export default async function setup() {
   }
   try {
     cpSync(resolve('dist'), join(directory, 'app'), { recursive: true })
-    for (const name of ['shareLocalServer.mjs', 'qwenVoiceServer.mjs', 'qwenVoiceMessages.mjs']) {
+    for (const name of ['shareLocalServer.mjs', 'qwenVoiceServer.mjs', 'qwenVoiceMessages.mjs', 'voice-opening.wav']) {
       cpSync(resolve('scripts', name), join(directory, name === 'shareLocalServer.mjs' ? 'server.mjs' : name))
     }
     cpSync(resolve('node_modules/ws'), join(directory, 'node_modules/ws'), { recursive: true })

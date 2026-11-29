@@ -9,8 +9,8 @@ It covers 26 areas, including university life, daily situations, and academic su
 ## Features
 
 - **Active recall:** practice English-to-Chinese meaning, Chinese/context-to-English recall, and sentence use. Each word sense has its own review history.
-- **FSRS spaced repetition:** schedule reviews around a target retention rate, with a shared daily study budget and adjustable new-expression limits.
-- **AI English speaking practice:** Qwen powers real-time voice conversations and recorded voice messages. Practice everyday, business, finance, accounting, or custom scenarios.
+- **FSRS spaced repetition:** learn new expressions and do scheduled reviews on three study days, then dedicate the next study day to reviewing those expressions. Unfinished reviews carry over.
+- **AI English speaking practice:** Qwen opens both real-time conversations and recorded voice-message sessions with a topic and can introduce selected practice words over several turns. Practice everyday, business, finance, accounting, or custom scenarios.
 - **AI feedback:** optional DeepSeek assistance for semantic grading, hints, vocabulary completion, and speaking transcript corrections. Save useful expressions from feedback into your review queue.
 - **Vocabulary and dictionaries:** 37,462 built-in senses, including 29,959 new V6 senses across 26 areas. Choose and rank your areas at first launch or in the library. Existing cloud accounts can opt in to new content while keeping their current vocabulary and progress.
 - **Learning evidence:** track recall, delayed retention, and contextual use separately. Completing a conversation does not automatically count as mastery.

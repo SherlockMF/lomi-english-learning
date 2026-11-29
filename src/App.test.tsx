@@ -385,6 +385,61 @@ describe('App integration', () => {
     expect(after.tracks).toEqual(before.tracks)
   }, 120_000)
 
+  it('saves bilingual cards before the dictionary responds and skips a second import', async () => {
+    let finish!: (value: import('./domain/types').DictionaryResult) => void
+    const lookup = vi.spyOn(dictionary, 'lookupDictionary').mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByText('今日学习计划', {}, { timeout: 20_000 })
+    await user.click(screen.getAllByRole('button', { name: '添加' })[0])
+    await user.click(await screen.findByRole('button', { name: '批量粘贴' }))
+    const input = 'merchant-portal-probe | 商户后台'
+    await user.type(screen.getByLabelText('批量词汇'), input)
+    await user.click(screen.getByRole('button', { name: '补全并加入队列' }))
+    await waitFor(() => expect(lookup).toHaveBeenCalledOnce())
+    expect((await getUserDataSnapshot()).words.filter(word => word.expression === 'merchant-portal-probe'))
+      .toEqual([expect.objectContaining({ status: 'active', zhGloss: '商户后台' })])
+    await user.click(screen.getAllByRole('button', { name: '今天' })[0])
+    expect(await screen.findByText('今日学习计划')).toBeInTheDocument()
+    await user.click(screen.getAllByRole('button', { name: '添加' })[0])
+    expect(screen.getByText(/已保存 1 条，可继续学习/)).toBeInTheDocument()
+    finish({ query: 'merchant-portal-probe', word: 'merchant-portal-probe', fetchedAt: new Date().toISOString(),
+      meanings: [{ partOfSpeech: 'noun', zhGloss: '商户后台', definition: 'a merchant portal', synonyms: [] }] })
+    await screen.findByText(/保存失败 0 条/, {}, { timeout: 5_000 })
+    await user.type(screen.getByLabelText('批量词汇'), input)
+    await user.click(screen.getByRole('button', { name: '补全并加入队列' }))
+    await screen.findByText(/跳过 1 条重复内容/)
+    expect(lookup).toHaveBeenCalledOnce()
+    expect((await getUserDataSnapshot()).words.filter(word => word.expression === 'merchant-portal-probe')).toHaveLength(1)
+  }, 30_000)
+
+  it('recovers a previously saved workspace phrase after reopening without another dictionary request', async () => {
+    const source = { query: 'merchant partnership', word: 'merchant partnership', fetchedAt: new Date().toISOString(),
+      meanings: [{ partOfSpeech: 'expression', zhGloss: '商户合作', definition: '', synonyms: [] }] }
+    await initializeDatabase()
+    const { saveDictionarySenses } = await import('./lib/wordSenses')
+    await saveDictionarySenses(source, [0], 'finance')
+    const before = await getUserDataSnapshot()
+    const word = before.words.find(w => w.expression === source.word)!
+    const lookup = vi.spyOn(dictionary, 'lookupDictionary').mockRejectedValue(new Error('词典接口返回 HTTP 502'))
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByText('今日学习计划', {}, { timeout: 20_000 })
+    await user.click(screen.getAllByRole('button', { name: '添加' })[0])
+    await user.click(await screen.findByRole('button', { name: '批量粘贴' }))
+    await user.type(screen.getByLabelText('批量词汇'), 'merchant partnership | 商户合作')
+    await user.click(screen.getByRole('button', { name: '补全并加入队列' }))
+    await user.click(await screen.findByRole('button', { name: '补全已有词条（1）' }))
+    await screen.findByText(/本次重试完成/)
+    const after = await getUserDataSnapshot()
+    expect(lookup).not.toHaveBeenCalled()
+    expect(after.words.filter(w => w.expression === source.word)).toEqual([expect.objectContaining({
+      id: word.id, zhGloss: word.zhGloss, enDefinition: expect.stringContaining('merchant'), partOfSpeech: 'noun',
+    })])
+    expect(after.memberships.filter(m => m.wordId === word.id)).toEqual(before.memberships.filter(m => m.wordId === word.id))
+    expect(after.tracks).toEqual(expect.arrayContaining(before.tracks))
+  }, 30_000)
+
   it('continues a bulk import if the connection closes during dictionary lookup', async () => {
     const user = userEvent.setup()
     render(<App />)
@@ -503,14 +558,14 @@ describe('App integration', () => {
     await user.click(await screen.findByRole('button', { name: '批量粘贴' }))
     await user.type(screen.getByLabelText('批量词汇'), 'retry-ratio-probe,比例,noun,finance\nretry-ratio-probe,比例,noun,finance\nretry-competitor-probe\nretry-wallet-probe')
     await user.click(screen.getByRole('button', { name: '补全并加入队列' }))
-    await screen.findByRole('button', { name: '重试失败词条（2）' }, { timeout: 10_000 })
+    await screen.findByRole('button', { name: '重试保存与词典补全（2）' }, { timeout: 10_000 })
     const before = await getUserDataSnapshot()
     const ratio = before.words.find((word) => word.expression === 'retry-ratio-probe')!
     const tracks = before.tracks.filter((track) => track.itemId === ratio.id).map((track) => ({ ...track, reps: 7 }))
     await writeBatch({ words: [{ ...ratio, status: 'paused', knownAt: '2026-10-27T00:00:00Z' }], tracks })
     retrying = true
     lookup.mockClear()
-    await user.click(screen.getByRole('button', { name: '重试失败词条（2）' }))
+    await user.click(screen.getByRole('button', { name: '重试保存与词典补全（2）' }))
     await screen.findByText(/本次重试完成/, {}, { timeout: 10_000 })
     expect(lookup).toHaveBeenCalledTimes(2)
     for (const query of ['retry-ratio-probe', 'retry-competitor-probe']) {
@@ -522,7 +577,7 @@ describe('App integration', () => {
     expect(ratios[0]).toMatchObject({ id: ratio.id, status: 'paused', knownAt: '2026-10-27T00:00:00Z', enDefinition: 'a dictionary definition' })
     expect(after.tracks.filter((track) => track.itemId === ratio.id)).toEqual(tracks)
     expect(after.memberships.filter((membership) => membership.wordId === ratio.id)).toEqual(before.memberships.filter((membership) => membership.wordId === ratio.id))
-    expect(screen.queryByRole('button', { name: /重试失败词条/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /重试保存与词典补全/ })).not.toBeInTheDocument()
   }, 120_000)
 
   it('loads supplemental senses at startup and keeps existing training state on subsequent boots', async () => {

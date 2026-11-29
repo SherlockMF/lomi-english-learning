@@ -6,6 +6,7 @@ import { closeDatabase, deleteVocabularyItem, getDatabase, initializeDatabase, r
   selectDatabaseAccount, setDatabaseTrackingEnabled, writeBatch } from '../src/lib/db'
 import { createInitialTracks, scheduleReview } from '../src/lib/scheduler'
 import { createCloudSync, type CloudSyncState, type CloudTransport } from '../src/lib/cloud/sync'
+import { mergeVocabularyCopies } from '../src/lib/vocabularyDuplicates'
 import { readCloudState } from '../src/lib/cloud/storage'
 import type { CloudChange } from '../src/lib/cloud/types'
 
@@ -146,6 +147,74 @@ describe.sequential('real IndexedDB → sync engine → Supabase SQL integration
     expect(await database.get('words', personal.id)).toEqual(personal)
     expect((await database.get('tracks', tracks[0].id))?.reps).toBe(1)
     expect(await database.get('attempts', 'dictionary-first-review')).toBeDefined()
+  })
+
+  it('moves a long review history before retiring its old track across sync batches', async () => {
+    const original = word('original')
+    const copy = word('copy')
+    const tracks = createInitialTracks([original, copy], now)
+    const learned = tracks.find(track => track.itemId === copy.id)!
+    setDatabaseTrackingEnabled(true)
+    await writeBatch({ words: [original, copy], tracks,
+      attempts: Array.from({ length: 201 }, (_, index) => attempt(`previous-${index}`, learned)) })
+    const harness = sqlTransport()
+    await harness.sync()
+    await expectSynced(harness)
+    await mergeVocabularyCopies(original, copy)
+    await harness.sync()
+    await expectSynced(harness)
+    const history = await cloudRows('review_attempts')
+    expect(history).toHaveLength(201)
+    expect(history.every(row => !row.deleted && row.data?.itemId === original.id)).toBe(true)
+  }, 30_000)
+
+  it('preserves a second device review submitted after an offline merge', async () => {
+    const keep = word('keep')
+    const copy = word('retired')
+    const tracks = createInitialTracks([keep, copy], now)
+    const old = tracks.find(t => t.itemId === copy.id)!
+    setDatabaseTrackingEnabled(true)
+    await writeBatch({ words: [keep, copy], tracks })
+    const harness = sqlTransport()
+    await harness.sync()
+    const { revision } = await readCloudState()
+    await mergeVocabularyCopies(keep, copy)
+    const late = attempt('other-device', old)
+    await db.query('select cloud_apply($1,$2::jsonb)', [revision, JSON.stringify([
+      { collection: 'tracks', id: old.id, data: scheduleReview(old, 'good', reviewedAt) },
+      { collection: 'attempts', id: late.id, data: late },
+    ])])
+    await harness.sync()
+    await expectSynced(harness)
+    expect(await cloudRows('review_attempts')).toMatchObject([{ id: late.id, data: { itemId: keep.id,
+      trackId: `${keep.id}:${old.type}`, trackBefore: { itemId: keep.id } }, deleted: false }])
+    expect(await (await getDatabase()).get('tracks', old.id)).toBeUndefined()
+    expect(await (await getDatabase()).get('tracks', `${keep.id}:${old.type}`)).toMatchObject({ reps: 1 })
+  })
+
+  it('reparents an offline answer on the device receiving a remote word merge', async () => {
+    const keep = word('remote-keep')
+    const copy = word('remote-copy')
+    const tracks = createInitialTracks([keep, copy], now)
+    const old = tracks.find(t => t.itemId === copy.id)!
+    setDatabaseTrackingEnabled(true)
+    await writeBatch({ words: [keep, copy], tracks })
+    const harness = sqlTransport()
+    await harness.sync()
+    const { revision } = await readCloudState()
+    await recordReview({ trackId: old.id, rating: 'good', reviewedAt: new Date(reviewedAt), desiredRetention: 0.9,
+      attempt: attempt('offline-answer', old) })
+    await db.query('select cloud_apply($1,$2::jsonb)', [revision, JSON.stringify([
+      { collection: 'words', id: keep.id, data: { ...keep, mergedWordIds: [copy.id] } },
+      ...tracks.filter(t => t.itemId === copy.id).map(t => ({ collection: 'tracks', id: t.id, data: null })),
+      { collection: 'words', id: copy.id, data: null },
+    ])])
+    await harness.sync()
+    await expectSynced(harness)
+    expect(await cloudRows('review_attempts')).toMatchObject([{ id: 'offline-answer', data: { itemId: keep.id } }])
+    const local = await getDatabase()
+    expect(await local.get('tracks', old.id)).toBeUndefined()
+    expect(await local.get('tracks', `${keep.id}:${old.type}`)).toMatchObject({ reps: 1 })
   })
 
   it('uploads and deletes more than 200 parent/child records over multiple real CAS batches', async () => {

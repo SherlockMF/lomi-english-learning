@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { SpeechAccent } from '../domain/types'
 import { useVoiceConfig } from '../lib/voice/config'
 import { VoiceRecorder, fromBase64, prepareVoiceRecording, wavBlob } from '../lib/voice/audio'
-import { VoiceMessageError, VoiceMessageSession } from '../lib/voice/messages'
-import { VOICE_SCENARIOS, voiceInstructions } from '../lib/voice/scenarios'
+import { VoiceMessageError, VoiceMessageSession, type VoiceMessageReply } from '../lib/voice/messages'
+import { VOICE_SCENARIOS, voiceInstructionBatches } from '../lib/voice/scenarios'
 import { generateVoiceFeedback, type VoiceFeedback } from '../lib/voice/feedback'
 import { hasDeepseekApiKey } from '../lib/llm/config'
 import { asRecord } from '../lib/voice/transcript'
@@ -49,6 +49,8 @@ export function VoiceMessages({ items, accent, selection, onSelection, onBack, o
   const currentScenario = VOICE_SCENARIOS.find((item) => item.id === selection.scenario) ?? VOICE_SCENARIOS[0]
   const scenarioDescription = selection.descriptions[selection.scenario]?.trim() ?? ''
   const selectedWords = useMemo(() => items.filter((item) => selection.selectedIds.includes(item.id)).map(({ expression, zhGloss }) => ({ expression, zhGloss })), [items, selection.selectedIds])
+  const batches = useMemo(() => voiceInstructionBatches({ scenario: selection.scenario, scenarioDescription, difficulty: selection.difficulty, accent, words: selectedWords }), [selection.scenario, scenarioDescription, selection.difficulty, accent, selectedWords])
+  const batchIndex = useRef(0)
   const hasSpeech = messages.some((message) => message.role === 'user' && message.final && message.text.trim())
   const history = useVoiceHistory()
   const { save: saveHistory } = history
@@ -116,6 +118,7 @@ export function VoiceMessages({ items, accent, selection, onSelection, onBack, o
     feedbackRef.current?.abort(); setFeedbackBusy(false); setFeedback(null)
     if (!retryMessage) {
       history.begin({ mode: 'messages', scenario: selection.scenario, description: scenarioDescription, difficulty: selection.difficulty })
+      batchIndex.current = 0
       clearAudio(); setMessages([]); setTokens({ input: 0, output: 0 })
     }
     clearInterval(practiceTimer.current)
@@ -124,7 +127,7 @@ export function VoiceMessages({ items, accent, selection, onSelection, onBack, o
     callRef.current = call
     try { prepareRecordingAudio() } catch { /* Recording will report the error if preparation still fails on press. */ }
     try {
-      const instructions = voiceInstructions({ scenario: selection.scenario, scenarioDescription, difficulty: selection.difficulty, accent, words: selectedWords })
+      const instructions = batches[batchIndex.current]
       const previousMessages = retryMessage ? messages.filter((item) => item.final && item.text).slice(-6).map(({ role, text }) => ({ role, text: text.slice(0, 250) })) : []
       let context = instructions
       while (previousMessages.length) {
@@ -135,13 +138,21 @@ export function VoiceMessages({ items, accent, selection, onSelection, onBack, o
       }
       await call.start(context)
       if (callRef.current !== call) return
+      if (!retryMessage) {
+        setNotice('AI 正在准备开场问题…')
+        const opening = await call.openTopic()
+        if (callRef.current !== call) return
+        const question = assistantMessage(opening)
+        setMessages([question]); setNotice('')
+        batchIndex.current = (batchIndex.current + 1) % batches.length
+      }
       setPhase('ready')
       const startedAt = Date.now()
       practiceTimer.current = setInterval(() => {
         const practiceSeconds = Math.floor((Date.now() - startedAt) / 1000)
         setElapsed(practiceSeconds)
       }, 500)
-      if (retryMessage) await send(retryMessage)
+      if (retryMessage) await send(retryMessage, true)
     } catch (error) {
       if (callRef.current !== call) return
       closeRecordingAudio()
@@ -150,22 +161,25 @@ export function VoiceMessages({ items, accent, selection, onSelection, onBack, o
     }
   }
 
-  async function send(message: VoiceMessage) {
+  function assistantMessage(reply: VoiceMessageReply): VoiceMessage {
+    const pcm = fromBase64(reply.audio)
+    const blob = wavBlob(pcm, 24000)
+    const usage = asRecord(reply.usage)
+    setTokens((previous) => ({ input: previous.input + tokenCount(usage.input_tokens), output: previous.output + tokenCount(usage.output_tokens) }))
+    return { id: `${reply.id}-reply`, role: 'assistant', text: reply.text, final: true, interrupted: false, audioUrl: audioUrl(blob), audioBlob: blob, duration: pcm.length / 48000, status: 'sent' }
+  }
+
+  async function send(message: VoiceMessage, restored = false) {
     const call = callRef.current
     if (!call || !message.pcm) return
     setPhase('processing'); setNotice('')
     setMessages((current) => current.map((item) => item.id === message.id ? { ...item, status: 'sending' } : item))
     try {
-      const reply = await call.send(message.id, message.pcm)
+      const reply = await call.send(message.id, message.pcm, batches.length > 1 && !restored ? batches[batchIndex.current] : undefined)
       if (callRef.current !== call) return
-      const pcm = fromBase64(reply.audio)
-      const replyBlob = wavBlob(pcm, 24000)
-      const replyUrl = audioUrl(replyBlob)
-      setMessages((current) => [...current.map((item) => item.id === message.id ? { ...item, text: reply.userText, final: Boolean(reply.userText.trim()), status: 'sent' as const } : item), {
-        id: `${message.id}-reply`, role: 'assistant', text: reply.text, final: true, interrupted: false, audioUrl: replyUrl, audioBlob: replyBlob, duration: pcm.length / 48000, status: 'sent',
-      }])
-      const usage = asRecord(reply.usage)
-      setTokens((previous) => ({ input: previous.input + tokenCount(usage.input_tokens), output: previous.output + tokenCount(usage.output_tokens) }))
+      const answer = assistantMessage(reply)
+      setMessages((current) => [...current.map((item) => item.id === message.id ? { ...item, text: reply.userText, final: Boolean(reply.userText.trim()), status: 'sent' as const } : item), answer])
+      batchIndex.current = (batchIndex.current + 1) % batches.length
       setPhase('ready')
     } catch (error) {
       if (callRef.current !== call) return
@@ -245,7 +259,7 @@ export function VoiceMessages({ items, accent, selection, onSelection, onBack, o
       <div className="voice-conversation">
         <div className="voice-call-status"><span role="status"><i className={active && phase !== 'connecting' ? 'is-live' : ''} aria-hidden="true" />{recording ? recordState === 'starting' ? '正在准备麦克风' : '正在录音' : PHASES[phase]}</span><span className="voice-countdown" aria-label={`已练习 ${elapsed} 秒`}>{Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, '0')}</span></div>
         <div className="voice-transcript" role="log" aria-label="语音消息记录" aria-live="polite" ref={transcriptRef}>
-          {messages.length ? messages.map((message, index) => <VoiceMessageBubble key={message.id} message={message} disabled={recording} autoPlay={message.role === 'assistant' && index === messages.length - 1 && active} onPlay={(audio) => { if (playbackRef.current !== audio) playbackRef.current?.pause(); playbackRef.current = audio }} onError={() => setNotice('浏览器未允许自动播放，请点击语音条播放。')} onRetry={message.status === 'failed' && !feedbackBusy && ['ready', 'ended', 'error'].includes(phase) ? () => void (callRef.current ? send(message) : start(message)) : undefined} />) : <div className="voice-empty"><span className="voice-mic-mark"><Icon name="mic" size={36} /></span><h2>{currentScenario.topic}</h2><p className="voice-scene-description">{scenarioDescription || '先录一条语音，AI 会接着聊。'}</p><small>录音时可以取消；发出后，点击语音条回听。</small></div>}
+          {messages.length ? messages.map((message, index) => <VoiceMessageBubble key={message.id} message={message} disabled={recording} autoPlay={message.role === 'assistant' && index === messages.length - 1 && active} onPlay={(audio) => { if (playbackRef.current !== audio) playbackRef.current?.pause(); playbackRef.current = audio }} onError={() => setNotice('浏览器未允许自动播放，请点击语音条播放。')} onRetry={message.status === 'failed' && !feedbackBusy && ['ready', 'ended', 'error'].includes(phase) ? () => void (callRef.current ? send(message) : start(message)) : undefined} />) : <div className="voice-empty"><span className="voice-mic-mark"><Icon name="mic" size={36} /></span><h2>{currentScenario.topic}</h2><p className="voice-scene-description">{scenarioDescription || '开始后，AI 会先提一个问题。'}</p><small>录音时可以取消；发出后，点击语音条回听。</small></div>}
         </div>
         <MicrophoneIndicator ref={meterRef} enabled={recordState === 'recording'} label={recordState === 'starting' ? '正在等待麦克风' : recordState === 'recording' ? '正在录音' : '麦克风已关闭'} confirmation={recordState === 'recording' ? `${seconds.toFixed(1)} 秒 / 60 秒` : undefined} />
         {notice && <p className="voice-notice" role="status">{notice}</p>}

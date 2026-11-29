@@ -149,6 +149,15 @@ export function enrichLocalWordFromPack(local: Word, pack: Word): { word: Word; 
     changed = true
   }
 
+  const aliases = new Set(next.mergedSenseKeys)
+  for (const key of pack.mergedSenseKeys ?? []) {
+    if (key !== next.senseKey && !aliases.has(key)) {
+      aliases.add(key)
+      changed = true
+    }
+  }
+  if (aliases.size) next.mergedSenseKeys = [...aliases]
+
   if (changed) {
     next.updatedAt = Date.parse(pack.updatedAt) > Date.parse(local.updatedAt)
       ? pack.updatedAt
@@ -279,7 +288,7 @@ export async function exportVocabularyPack(now = new Date()): Promise<Vocabulary
     version: 1,
     kind: 'vocabulary-pack',
     exportedAt: now.toISOString(),
-    words: snapshot.words.map(({ knownAt: _knownAt, ...word }) => word),
+    words: snapshot.words.map(({ knownAt: _knownAt, mergedWordIds: _mergedWordIds, ...word }) => word),
     lists: snapshot.lists.length ? snapshot.lists : ALL_VOCABULARY_LISTS,
     memberships: snapshot.memberships,
   }
@@ -310,10 +319,17 @@ export async function importVocabularyPack(
   const pack = parseVocabularyPack(input)
   const snapshot = await getUserDataSnapshot()
 
-  const localByIdentity = new Map(
-    snapshot.words.map((word) => [wordIdentity(word), word] as const),
-  )
-  const localById = new Map(snapshot.words.map((word) => [word.id, word] as const))
+  const localByIdentity = new Map(snapshot.words.map(word => [wordIdentity(word), word.id]))
+  const localById = new Map<string, Word>()
+  function indexWord(word: Word) {
+    localById.set(word.id, word)
+    localByIdentity.set(wordIdentity(word), word.id)
+    for (const senseKey of word.mergedSenseKeys ?? []) {
+      const alias = wordIdentity({ expression: word.expression, senseKey })
+      if (!localByIdentity.has(alias)) localByIdentity.set(alias, word.id)
+    }
+  }
+  for (const word of snapshot.words) indexWord(word)
   const localIds = new Set(snapshot.words.map((word) => word.id))
   const localMembershipKeys = new Set(
     snapshot.memberships.map((item) => `${item.wordId}\u0000${item.listId}`),
@@ -340,18 +356,19 @@ export async function importVocabularyPack(
       unchanged += 1
       continue
     }
-    const localWord = localByIdentity.get(identity)
+    const localId = localByIdentity.get(identity)
+    const localWord = localId && localById.get(localId)
 
     if (!localWord) {
       const id = allocateWordId(packWord.id, localIds, usedNewIds)
       usedNewIds.add(id)
-      const { knownAt: _knownAt, ...lexicalWord } = packWord
+      const { knownAt: _knownAt, mergedWordIds: _mergedWordIds, ...lexicalWord } = packWord
       const word = { ...lexicalWord, id }
       wordsToWrite.push(word)
       newWordsForTracks.push(word)
       packWordIdToLocalId.set(packWord.id, id)
       localIds.add(id)
-      localByIdentity.set(identity, word)
+      indexWord(word)
       added += 1
       continue
     }
@@ -363,7 +380,7 @@ export async function importVocabularyPack(
     )
     if (changed) {
       wordsToWrite.push(merged)
-      localByIdentity.set(identity, merged)
+      indexWord(merged)
       updated += 1
     } else {
       unchanged += 1

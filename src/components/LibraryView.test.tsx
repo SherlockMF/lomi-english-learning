@@ -230,3 +230,29 @@ it('does not close a reopened editor when an earlier save completes', async () =
   expect(screen.getByRole('heading', { name: '编辑 interest' })).toBeInTheDocument()
   expect(screen.getByLabelText('中文义项')).toHaveValue('第二次编辑的草稿')
 })
+
+it('reviews imported copies before merging and keeps another meaning out of the group', async () => {
+  const user = userEvent.setup()
+  const copy = { ...sense, source: 'custom' as const, id: 'copy' }
+  const merge = vi.fn().mockResolvedValue(undefined)
+  render(<LibraryView {...props([sense, copy, curiosity])} onMergeDuplicates={merge} />)
+  await user.click(screen.getByRole('button', { name: '检查重复' }))
+  const panel = screen.getByRole('region', { name: '重复词条' })
+  expect(within(panel).getByText('发现 1 组疑似重复')).toBeInTheDocument()
+  expect(within(panel).queryByText('兴趣')).not.toBeInTheDocument()
+  expect(merge).not.toHaveBeenCalled()
+  await user.click(within(panel).getByRole('button', { name: '确认合并' }))
+  expect(merge).toHaveBeenCalledWith(sense, copy)
+})
+
+it('compares the two adverbs even when an adjective has the same Chinese gloss', async () => {
+  const user = userEvent.setup()
+  const adjective = { ...sense, id: 'a', expression: 'fast', zhGloss: '快', enDefinition: 'quick', partOfSpeech: 'adjective' }
+  const adverb = { ...adjective, id: 'b', partOfSpeech: 'adverb', enDefinition: 'quickly' }
+  const copy = { ...adverb, id: 'c', source: 'custom' as const, partOfSpeech: 'adv.' }
+  const merge = vi.fn().mockResolvedValue(undefined)
+  render(<LibraryView {...props([adjective, adverb, copy])} onMergeDuplicates={merge} />)
+  await user.click(screen.getByRole('button', { name: '检查重复' }))
+  await user.click(screen.getByRole('button', { name: '确认合并' }))
+  expect(merge).toHaveBeenCalledWith(adverb, copy)
+})

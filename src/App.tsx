@@ -58,8 +58,9 @@ import {
   removeWordFromList,
   writeBatch,
 } from './lib/db'
+import { mergeVocabularyCopies } from './lib/vocabularyDuplicates'
 import { lookupDictionary } from './lib/dictionary'
-import { applyBundledDictionarySenses, saveDictionarySenses, type DictionarySenseEdit } from './lib/wordSenses'
+import { applyBundledDictionarySenses, saveDictionarySenses, savePastedVocabulary, type DictionarySenseEdit } from './lib/wordSenses'
 import { prepareVocabularyImportRow, type ImportCategory, type VocabularyImportRow, type VocabularyImportSummary } from './lib/vocabularyImport'
 import { evaluateAssist } from './lib/llm/evaluateAssist'
 import { hasDeepseekApiKey } from './lib/llm/config'
@@ -121,6 +122,7 @@ interface AppProps {
 }
 
 function App({ onReady, onBusyChange, onRequestLogin, initialTab = 'today', onTabChange, account, dataReady = true, preserveVocabulary = false, accountMembership }: AppProps = {}) {
+  const [keepImportPage, setKeepImportPage] = useState(false)
   const [tab, setTab] = useState<AppTab>(initialTab)
   const preview = Boolean(onRequestLogin)
   const [items, setItems] = useState<VocabularyItem[]>([])
@@ -417,7 +419,7 @@ function App({ onReady, onBusyChange, onRequestLogin, initialTab = 'today', onTa
         matchKind: detail.matchKind,
         suggestedRating: detail.suggestedRating,
         wasPriorityStudy: itemMap.get(task.itemId)?.listSlugs.includes('my-vocabulary') ?? false,
-        wasNewItem: isNewLearningTask(task, tracks, attempts),
+        wasNewItem: session?.plan.cycleDay !== 4 && isNewLearningTask(task, tracks, attempts),
       },
     }))
     const changedById = new Map(result.tracks.map((track) => [track.id, track]))
@@ -503,16 +505,20 @@ function App({ onReady, onBusyChange, onRequestLogin, initialTab = 'today', onTa
   async function bulkAdd(
     rows: VocabularyImportRow[],
     category: ImportCategory,
-    onProgress?: (completed: number, total: number) => void,
+    onProgress?: (completed: number, total: number, savedMessage?: string) => void,
     retry = false,
   ) {
     const database = getDatabaseSession()
-    const wordIdTransaction = await database.transaction(['words'], 'readonly')
-    const [wordIds] = await Promise.all([wordIdTransaction.store.getAllKeys(), wordIdTransaction.done])
-    const preserveExistingTrainingIds = new Set(wordIds)
-    const seen = new Set<string>()
+    setKeepImportPage(true)
+    const saved = await savePastedVocabulary(rows, category, retry)
+    database.assertCurrent()
+    const summary: VocabularyImportSummary = { added: saved.added, sensesAdded: saved.added, skipped: saved.skipped,
+      failed: [], enrichmentFailed: [], incompleteExisting: saved.incompleteExisting, warnings: [] }
+    const savedMessage = saved.added ? `已保存 ${saved.added} 条，可继续学习。` : ''
+    onProgress?.(0, saved.pending.length, savedMessage)
+    if (saved.added) await refreshData()
+    let dictionaryChanged = false
     const lookups = new Map<string, Promise<DictionaryResult>>()
-    const summary: VocabularyImportSummary = { added: 0, skipped: 0, sensesAdded: 0, failed: [], enrichmentFailed: [], warnings: [] }
     const lookup = (expression: string) => {
       const key = expressionKey(expression)
       let pending = lookups.get(key)
@@ -523,34 +529,39 @@ function App({ onReady, onBusyChange, onRequestLogin, initialTab = 'today', onTa
       return pending
     }
     const batchSize = retry ? 1 : 3
-    for (let start = 0; start < rows.length; start += batchSize) {
+    for (let start = 0; start < saved.pending.length; start += batchSize) {
       database.assertCurrent()
-      const batch = rows.slice(start, start + batchSize)
-      const prepared = await Promise.allSettled(batch.map((row) => prepareVocabularyImportRow(row, lookup, category)))
-      for (const [index, row] of batch.entries()) {
+      const batch = saved.pending.slice(start, start + batchSize)
+      const prepared = await Promise.allSettled(batch.map(({ row }) => prepareVocabularyImportRow(row, lookup, category)))
+      for (const [index, { row, savedId }] of batch.entries()) {
         database.assertCurrent()
-        const key = JSON.stringify([expressionKey(row.expression), expressionKey(row.zhGloss), row.partOfSpeech ?? '', row.category ?? category, expressionKey(row.enDefinition ?? '')])
         const candidate = prepared[index]
         try {
-          if (seen.has(key)) { summary.skipped += 1; continue }
-          seen.add(key)
           if (candidate.status === 'rejected') throw candidate.reason
           const entry = candidate.value
-          const saved = await saveDictionarySenses(entry.result, entry.selectedIndices, entry.category, undefined,
-            { preserveExistingTraining: true, preserveExistingTrainingIds })
-          if (saved.added || saved.activated) summary.added += 1
-          else summary.skipped += 1
-          summary.sensesAdded += saved.added
           if (entry.warning) summary.warnings.push(entry.warning)
-          if (entry.enrichmentFailed) summary.enrichmentFailed.push(row)
+          if (entry.enrichmentFailed) { summary.enrichmentFailed.push(row); continue }
+          const key = expressionKey(row.expression)
+          const result = savedId ? { ...entry.result, word: row.expression } : entry.result
+          const enriched = await saveDictionarySenses(result, entry.selectedIndices, entry.category, undefined,
+            { preserveExistingTraining: true, preserveExistingTrainingIds: savedId ? undefined : saved.existingIds,
+              importWords: saved.byExpression.get(key) ?? [], savedId })
+          dictionaryChanged ||= enriched.changed
+          if (!savedId) {
+            if (enriched.added || enriched.activated) summary.added++
+            else summary.skipped++
+          }
+          summary.sensesAdded += enriched.added
         } catch (error) {
           if (error instanceof DatabaseConnectionError) throw error
-          summary.failed.push({ row, message: error instanceof Error ? error.message : '补全或保存失败，请重试。' })
-        } finally { onProgress?.(start + index + 1, rows.length) }
+          const message = error instanceof Error ? error.message : '补全或保存失败，请重试。'
+          if (savedId) { summary.enrichmentFailed.push(row); summary.warnings.push(`${row.expression}：${message}`) }
+          else summary.failed.push({ row, message })
+        } finally { onProgress?.(start + index + 1, saved.pending.length, savedMessage) }
       }
     }
     database.assertCurrent()
-    await refreshData()
+    if (dictionaryChanged) await refreshData()
     return summary
   }
 
@@ -845,7 +856,7 @@ function App({ onReady, onBusyChange, onRequestLogin, initialTab = 'today', onTa
             tracks={learningTrackSnapshots}
           />
         )}
-        {tab === 'add' && (
+        {(tab === 'add' || keepImportPage) && <div hidden={tab !== 'add'}>
           <AddView
             onRequestLogin={onRequestLogin}
             onAdd={addCustomItem}
@@ -855,7 +866,7 @@ function App({ onReady, onBusyChange, onRequestLogin, initialTab = 'today', onTa
             onLookup={lookupDictionary}
             onSaveDictionary={saveDictionaryEntry}
           />
-        )}
+        </div>}
         {tab === 'library' && (
           <LibraryView
             onRequestLogin={onRequestLogin}
@@ -870,6 +881,11 @@ function App({ onReady, onBusyChange, onRequestLogin, initialTab = 'today', onTa
             onUpdate={updateItem}
             evidenceByItemId={stats.evidenceByItemId}
             onCompleteSenses={completeSenses}
+            onMergeDuplicates={async (keep, copy) => {
+              if (onRequestLogin) { onRequestLogin(); throw new Error('请登录后合并词条。') }
+              await mergeVocabularyCopies(keep, copy)
+              await refreshData()
+            }}
           />
         )}
         {tab === 'voice' && <VoicePractice items={items} accent={settings.speechAccent} onRequestLogin={onRequestLogin} onSaveExpression={saveSpokenExpression} learningGoal={settings.learningGoal} trial={accountMembership?.plan === 'trial'} />}
@@ -885,6 +901,7 @@ function App({ onReady, onBusyChange, onRequestLogin, initialTab = 'today', onTa
           ensureUsageItem={ensureUsageItem}
           evaluate={evaluateTask}
           initialTasks={session.plan.tasks}
+          cycleDay={session.plan.cycleDay}
           items={items}
           key={session.id}
           mode={session.newItemTarget === undefined ? 'core' : 'extension'}

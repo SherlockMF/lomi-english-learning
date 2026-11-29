@@ -157,7 +157,7 @@ function RealtimeVoicePractice({ items, accent, selection, onSelection, onBack, 
       <div className="voice-conversation">
         <div className="voice-call-status"><span role="status"><i className={connected ? 'is-live' : ''} aria-hidden="true" />{PHASE_LABELS[snapshot.phase]}{snapshot.muted && connected ? ' · 麦克风已静音' : ''}</span><span className="voice-countdown" aria-label={`已练习 ${snapshot.elapsedSeconds} 秒`}>{Math.floor(snapshot.elapsedSeconds / 60)}:{String(snapshot.elapsedSeconds % 60).padStart(2, '0')}</span></div>
         <div className="voice-transcript" ref={transcriptRef} role="log" aria-label="对话字幕" aria-live="polite" aria-relevant="additions text">
-          {snapshot.turns.length === 0 ? <div className="voice-empty"><span className="voice-mic-mark"><Icon name="mic" size={36} /></span><h2>{currentScenario.topic}</h2><p className="voice-scene-description">{scenarioDescription || '不必想好每句话。先开口，AI 会接着聊。'}</p><small>可以插话，也可以请 AI 用中文解释。</small></div> : <div ref={transcriptContentRef}>{snapshot.turns.map((turn, index) => <div className={`voice-turn voice-turn-${turn.role}`} key={turn.id}>
+          {snapshot.turns.length === 0 ? <div className="voice-empty"><span className="voice-mic-mark"><Icon name="mic" size={36} /></span><h2>{currentScenario.topic}</h2><p className="voice-scene-description">{scenarioDescription || '开始后，AI 会先提一个问题。'}</p><small>可以插话，也可以请 AI 用中文解释。</small></div> : <div ref={transcriptContentRef}>{snapshot.turns.map((turn, index) => <div className={`voice-turn voice-turn-${turn.role}`} key={turn.id}>
             <span>{turn.role === 'user' ? '你' : 'AI 陪练'}</span>
             <div className="voice-turn-content">
               <p>{turn.text || (active ? '正在识别…' : '未收到转写')}</p>

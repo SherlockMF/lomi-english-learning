@@ -177,6 +177,8 @@ export function validateWord(value: unknown, path: string): Word {
     'expression',
     'lemma',
     'senseKey',
+    'mergedSenseKeys',
+    'mergedWordIds',
     'zhGloss',
     'enDefinition',
     'partOfSpeech',
@@ -204,6 +206,8 @@ export function validateWord(value: unknown, path: string): Word {
   stringAt(record.expression, `${path}.expression`, true)
   stringAt(record.lemma, `${path}.lemma`, true)
   stringAt(record.senseKey, `${path}.senseKey`, true)
+  if (record.mergedWordIds !== undefined) arrayAt(record.mergedWordIds, `${path}.mergedWordIds`, validateString)
+  if (record.mergedSenseKeys !== undefined) arrayAt(record.mergedSenseKeys, `${path}.mergedSenseKeys`, validateString)
   stringAt(record.zhGloss, `${path}.zhGloss`)
   stringAt(record.enDefinition, `${path}.enDefinition`)
   stringAt(record.partOfSpeech, `${path}.partOfSpeech`)

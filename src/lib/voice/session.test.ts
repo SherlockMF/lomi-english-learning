@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { VoiceSession } from './session'
 
+const cue = vi.hoisted(() => ({ track: {}, play: vi.fn(), stop: vi.fn(), close: vi.fn() }))
+vi.mock('./openingCue', () => ({ prepareOpeningCue: () => cue }))
+
 class Channel extends EventTarget {
   readyState = 'open'
   label = 'txt'
@@ -31,6 +34,7 @@ let request: ReturnType<typeof vi.fn>
 let audio: HTMLAudioElement
 
 beforeEach(() => {
+  cue.play.mockReset().mockResolvedValue(undefined); cue.close.mockReset()
   Peer.instances = []
   track.enabled = true
   track.stop.mockClear()
@@ -57,6 +61,10 @@ async function ready(call: VoiceSession) {
   pc.channel.event({ type: 'session.created' })
   expect(track.enabled).toBe(false)
   pc.channel.event({ type: 'session.updated' })
+  pc.channel.event({ type: 'input_audio_buffer.speech_started', item_id: 'app-cue' })
+  pc.channel.event({ type: 'input_audio_buffer.speech_stopped', item_id: 'app-cue' })
+  pc.channel.event({ type: 'response.created', response: { id: 'opening' } })
+  pc.channel.event({ type: 'response.done', response: { id: 'opening', status: 'completed' } })
   return pc
 }
 
@@ -70,14 +78,15 @@ describe('voice lifecycle', () => {
     expect(pc.channel.sent).toHaveLength(0)
     expect(pc.sender.replaceTrack).toHaveBeenCalledTimes(1)
     pc.channel.event({ type: 'session.created' })
-    expect(pc.sender.replaceTrack).toHaveBeenLastCalledWith(track)
+    expect(pc.sender.replaceTrack).toHaveBeenLastCalledWith(cue.track)
     expect(track.enabled).toBe(false)
     expect(pc.channel.sent[0].type).toBe('session.update')
     pc.channel.event({ type: 'session.created' })
     expect(pc.sender.replaceTrack).toHaveBeenCalledTimes(2)
     expect(pc.channel.sent).toHaveLength(1)
     pc.channel.event({ type: 'session.updated' })
-    expect(track.enabled).toBe(true)
+    expect(cue.play).toHaveBeenCalledOnce()
+    expect(track.enabled).toBe(false)
     call.end()
   })
 
@@ -150,8 +159,8 @@ describe('voice lifecycle', () => {
     } })
     expect(track.enabled).toBe(false)
     txt.event({ type: 'session.updated' })
-    expect(track.enabled).toBe(true)
-    expect(call.snapshot.phase).toBe('ready')
+    expect(track.enabled).toBe(false)
+    expect(call.snapshot.phase).toBe('thinking')
     expect(txt.sent.some(event => event.type === 'response.create')).toBe(false)
     call.end()
     expect(track.stop).toHaveBeenCalledTimes(1)
@@ -169,9 +178,9 @@ describe('voice lifecycle', () => {
     expect(pc.channel.sent[1]).toMatchObject({ type: 'session.update', session: { instructions: expect.any(String) } })
     expect(pc.channel.sent[1].session).not.toHaveProperty('turn_detection')
     pc.channel.event({ type: 'session.updated' })
-    expect(call.snapshot.phase).toBe('ready')
+    expect(call.snapshot.phase).toBe('thinking')
     expect(call.snapshot.notice).toContain('默认断句')
-    expect(track.enabled).toBe(true)
+    expect(track.enabled).toBe(false)
     expect(request).toHaveBeenCalledTimes(1)
     call.end()
   })
@@ -189,18 +198,26 @@ describe('voice lifecycle', () => {
     expect(call.snapshot.phase).toBe('ended')
   })
 
-  it('waits for user speech instead of generating a response with empty conversation history', async () => {
+  it('uses a private app audio cue once for the opening and keeps it out of the transcript', async () => {
     const call = session()
-    const pc = await ready(call)
-    expect(pc.channel.sent.map(event => event.type)).toEqual(['session.update'])
+    await call.start()
+    const pc = Peer.instances[0]
+    pc.channel.event({ type: 'session.created' })
+    pc.channel.event({ type: 'session.updated' })
+    pc.channel.event({ type: 'session.updated' })
+    expect(cue.play).toHaveBeenCalledOnce()
+    expect(track.enabled).toBe(false)
+    expect(pc.sender.replaceTrack).toHaveBeenLastCalledWith(cue.track)
+    pc.channel.event({ type: 'input_audio_buffer.speech_started', item_id: 'cue' })
+    pc.channel.event({ type: 'input_audio_buffer.speech_stopped', item_id: 'cue' })
+    pc.channel.event({ type: 'response.created', response: { id: 'opening' } })
+    pc.channel.event({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'cue', transcript: 'Please start our conversation.' })
+    pc.channel.event({ type: 'response.audio_transcript.done', item_id: 'question', response_id: 'opening', transcript: 'What is on your shopping list?' })
+    pc.channel.event({ type: 'response.done', response: { id: 'opening', status: 'completed' } })
+    expect(call.snapshot.turns.map(turn => turn.role)).toEqual(['assistant'])
+    expect(call.snapshot.turns[0].text).toContain('shopping list')
     expect(track.enabled).toBe(true)
-    pc.channel.event({ type: 'input_audio_buffer.speech_started', item_id: 'first-user' })
-    pc.channel.event({ type: 'input_audio_buffer.speech_stopped' })
-    pc.channel.event({ type: 'response.created', response: { id: 'first-reply' } })
-    pc.channel.event({ type: 'response.audio_transcript.done', item_id: 'answer', response_id: 'first-reply', transcript: 'Hello. How can I help?' })
-    pc.channel.event({ type: 'response.done', response: { id: 'first-reply', status: 'completed' } })
-    expect(call.snapshot.phase).toBe('ready')
-    expect(call.snapshot.turns.some(turn => turn.text === 'Hello. How can I help?')).toBe(true)
+    expect(pc.sender.replaceTrack).toHaveBeenLastCalledWith(track)
     expect(pc.channel.sent.some(event => event.type === 'response.create')).toBe(false)
     call.end()
   })
@@ -212,7 +229,7 @@ describe('voice lifecycle', () => {
     call.requestHelp(kind)
     expect(pc.channel.sent).toHaveLength(0)
     expect(call.snapshot.phase).toBe('ready')
-    expect(call.snapshot.notice).toContain('请先开口')
+    expect(call.snapshot.notice).toContain('AI 说完第一句')
     pc.channel.event({ type: 'input_audio_buffer.speech_started', item_id: 'first-user' })
     expect(call.snapshot.notice).toBe('')
     call.end()

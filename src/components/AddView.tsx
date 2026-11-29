@@ -37,7 +37,7 @@ interface AddViewProps {
   onBulkAdd: (
     rows: VocabularyImportRow[],
     category: ImportCategory,
-    onProgress?: (completed: number, total: number) => void,
+    onProgress?: (completed: number, total: number, savedMessage?: string) => void,
     retry?: boolean,
   ) => Promise<VocabularyImportSummary>
   onEnrich?: (
@@ -83,7 +83,10 @@ export function AddView({ onLookup, onAdd, onBulkAdd, onEnrich, onSaveDictionary
   const [bulkProgress, setBulkProgress] = useState('')
   const [bulkSummary, setBulkSummary] = useState<VocabularyImportSummary | null>(null)
   const [bulkSummaryCategory, setBulkSummaryCategory] = useState<ImportCategory>('auto')
-  const retryRows = bulkSummary ? [...bulkSummary.failed.map(({ row }) => row), ...bulkSummary.enrichmentFailed] : []
+  const retryRows = bulkSummary ? [...bulkSummary.failed.map(({ row }) => row), ...bulkSummary.enrichmentFailed, ...(bulkSummary.incompleteExisting ?? [])] : []
+  const retryLabel = bulkSummary?.failed.length
+    ? retryRows.length > bulkSummary.failed.length ? '重试保存与词典补全' : '重试保存'
+    : bulkSummary?.enrichmentFailed.length ? '重试词典补全' : '补全已有词条'
   const [copyMessage, setCopyMessage] = useState('')
   const [workMessage, setWorkMessage] = useState('')
 
@@ -267,13 +270,13 @@ export function AddView({ onLookup, onAdd, onBulkAdd, onEnrich, onSaveDictionary
     if (!rows.length || saving) return
     setSaving(true)
     setSaveMessage('')
-    setBulkProgress(`正在${retry ? '重试' : '补全'} 0 / ${rows.length}`)
+    setBulkProgress(retry ? '正在重试…' : '正在查重并保存…')
     try {
-      const onProgress = (completed: number, total: number) => setBulkProgress(`正在${retry ? '重试' : '补全'} ${completed} / ${total}`)
+      const onProgress = (completed: number, total: number, savedMessage = '') => setBulkProgress(`${savedMessage}${total ? `正在${retry ? '重试' : '后台补全'} ${completed} / ${total}` : ''}`)
       const result = retry ? await onBulkAdd(rows, importCategory, onProgress, true) : await onBulkAdd(rows, importCategory, onProgress)
       setBulkSummary(result)
       setBulkSummaryCategory(importCategory)
-      const outcome = `保存失败 ${result.failed.length} 条，已保存但补全失败 ${result.enrichmentFailed.length} 条。`
+      const outcome = `保存失败 ${result.failed.length} 条，${result.enrichmentFailed.length ? `${result.enrichmentFailed.length} 条已保存，可继续学习，词典资料待补全。` : ''}`
       setSaveMessage(`${retry ? '本次重试完成' : `已处理 ${result.added} 条新增内容`}，新增 ${result.sensesAdded} 个义项；${retry ? '' : `跳过 ${result.skipped} 条重复内容，`}${outcome}${!retry && bulkParsed.errors.length ? '还有格式待修正，已保留整段输入及表头；再次添加会跳过已有义项。' : ''}`)
       const failedLines = result.failed.map(({ row }) => !row.zhGloss && !row.partOfSpeech && !row.category && !row.enDefinition && !row.exampleEn && !row.exampleZh ? row.expression
         : [row.expression, row.zhGloss, row.partOfSpeech ?? '', row.category ?? '', row.enDefinition ?? '', row.exampleEn ?? '', row.exampleZh ?? ''].map((field) => `"${field.replaceAll('"', '""')}"`).join(','))
@@ -543,21 +546,22 @@ export function AddView({ onLookup, onAdd, onBulkAdd, onEnrich, onSaveDictionary
               {bulkProgress || `识别到 ${bulkParsed.rows.length} 条内容，${bulkParsed.errors.length} 条格式待修正`}
             </span>
             <button className="primary-button" disabled={!bulkParsed.rows.length || saving} onClick={() => void handleBulkSave()} type="button">
-              <Icon name="plus" size={18} /> {saving ? '补全并保存中…' : '补全并加入队列'}
+              <Icon name="plus" size={18} /> {saving ? '正在处理…' : '补全并加入队列'}
             </button>
           </div>
-          <p className="field-help">每行明确写出的分类优先。自动分类可在词库编辑修正；重复导入保留已有训练状态和进度。失败内容会保留在输入框。</p>
+          <p className="field-help">带中文的词条先保存，可切换到「今天」开始学习。词典资料随后补全，纯英文词条查到释义后保存。</p>
           {bulkParsed.rows.length > 0 && <ul className="bulk-preview" aria-label="批量内容预览">{bulkParsed.rows.slice(0, 5).map((row, index) => <li key={index}>
             <strong>{row.expression}</strong><span>{row.zhGloss || '自动补全词义'}</span><small>{row.category ? categoryLabels[row.category] : bulkCategory === 'auto' ? '逐义项自动归类' : categoryLabels[bulkCategory]}</small>
           </li>)}</ul>}
           {bulkParsed.errors.length > 0 && <div className="inline-alert warning" role="alert">{bulkParsed.errors.map((error) => <p key={error.line}>第 {error.line} 行：{error.message}</p>)}</div>}
           {saveMessage && <div className="inline-alert" role="status">{saveMessage}</div>}
-          {bulkSummary && (bulkSummary.failed.length > 0 || bulkSummary.warnings.length > 0) && <div className="inline-alert warning">
+          {bulkSummary && (retryRows.length > 0 || bulkSummary.warnings.length > 0) && <div className="inline-alert warning">
             {retryRows.length > 0 && <>
-              <button className="secondary-button" disabled={saving} onClick={() => void handleBulkSave(true)} type="button">重试失败词条（{retryRows.length}）</button>
-              <p>只重试下方失败词条，保留已有内容和学习进度。重试列表仅在当前添加页保留。</p>
+              <button className="secondary-button" disabled={saving} onClick={() => void handleBulkSave(true)} type="button">{retryLabel}（{retryRows.length}）</button>
+              <p>只处理下方列出的词条。已保存的中文义项和学习进度会保留。</p>
             </>}
             {bulkSummary.failed.map(({ row, message }, index) => <p key={`failed-${index}`}>{row.expression}：{message}</p>)}
+            {!!bulkSummary.incompleteExisting?.length && <p>{bulkSummary.incompleteExisting.length} 条已有中文释义，可以补充词典资料。</p>}
             {bulkSummary.warnings.map((message, index) => <p key={`warning-${index}`}>{message}</p>)}
           </div>}
         </section>

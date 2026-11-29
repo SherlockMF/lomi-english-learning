@@ -36,6 +36,10 @@ import {
   setDictionaryCache,
   writeBatch,
 } from './db'
+import { mergeVocabularyCopies } from './vocabularyDuplicates'
+import { dictionarySenseKey, saveDictionarySenses, savePastedVocabulary } from './wordSenses'
+import { exportVocabularyPack, importVocabularyPack } from './vocabularyPack'
+import { validateWord } from './backup'
 import { createSerialQueue } from './serialQueue'
 
 const timestamp = '2026-08-10T00:00:00.000Z'
@@ -109,6 +113,80 @@ describe('IndexedDB persistence', () => {
   afterEach(async () => {
     await closeDatabase()
     await deleteDB(DATABASE_NAME)
+  })
+
+  it('merges two copies atomically while retaining review history, scheduling and memberships', async () => {
+    const retained = word()
+    const copy = word({ id: 'copy', source: 'custom', expression: ' ASSET ', collocations: ['net asset'] })
+    const learned = track({ itemId: copy.id, id: 'legacy-track', reps: 4, lastReview: timestamp })
+    await writeBatch({ words: [retained, copy], lists: ALL_VOCABULARY_LISTS, tracks: [track(), learned],
+      attempts: [attempt({ itemId: copy.id, trackId: learned.id, trackBefore: learned })],
+      memberships: [{ id: 'legacy-membership', wordId: copy.id, listId: LIST_IDS.business, priority: 1, sortOrder: 5 }] })
+    await mergeVocabularyCopies(retained, copy)
+    const after = await getUserDataSnapshot()
+    expect(after.words).toHaveLength(1)
+    expect(after.words[0].collocations).toEqual(['current asset', 'net asset'])
+    expect(after.memberships).toMatchObject([{ wordId: retained.id, listId: LIST_IDS.business }])
+    expect(after.tracks).toContainEqual(expect.objectContaining({ id: 'track-1', itemId: retained.id, reps: 4 }))
+    expect(after.attempts).toMatchObject([{ id: 'attempt-1', trackId: 'track-1', itemId: retained.id,
+      trackBefore: { id: 'track-1', itemId: retained.id } }])
+    await expect(mergeVocabularyCopies(retained, copy)).rejects.toThrow()
+  })
+
+  it('keeps priority and stable list IDs when importing a previously merged dictionary or pack sense', async () => {
+    const retained = word({ priority: 1 })
+    const meaning = { partOfSpeech: 'n.', definition: 'A useful resource.', zhGloss: '资产', synonyms: [],
+      senseKey: 'dictionary:youdao:copy-first-sense' }
+    const copy = word({ id: 'copy', source: 'dictionary', senseKey: dictionarySenseKey(meaning), priority: 5,
+      partOfSpeech: meaning.partOfSpeech, enDefinition: meaning.definition })
+    await writeBatch({ words: [retained, copy], lists: ALL_VOCABULARY_LISTS, memberships: [
+      { id: 'membership-copy-business', wordId: copy.id, listId: LIST_IDS.business, priority: 3, sortOrder: 0 },
+      { id: 'membership-copy-daily', wordId: copy.id, listId: LIST_IDS.daily, priority: 5, sortOrder: 0 },
+      { id: 'membership-retained-daily', wordId: retained.id, listId: LIST_IDS.daily, priority: 1, sortOrder: 0 },
+    ] })
+    await mergeVocabularyCopies(retained, copy)
+    const merged = await getUserDataSnapshot()
+    expect(merged.words[0].priority).toBe(1)
+    expect(merged.memberships.find(m => m.listId === LIST_IDS.business)?.id).toBe(`membership-${retained.id}-business`)
+    expect(merged.memberships.find(m => m.listId === LIST_IDS.daily)?.priority).toBe(1)
+    expect(validateWord(merged.words[0], '$.word')).toEqual(merged.words[0])
+    const result = { query: 'asset', word: 'asset', fetchedAt: timestamp, meanings: [meaning] }
+    expect((await saveDictionarySenses(result, [0], 'daily')).added).toBe(0)
+    expect((await savePastedVocabulary([{ expression: 'asset', zhGloss: '资产', partOfSpeech: 'n.',
+      enDefinition: meaning.definition }], 'daily', false)).added).toBe(0)
+    expect((await importVocabularyPack({ version: 1, kind: 'vocabulary-pack', exportedAt: timestamp,
+      words: [copy], lists: [], memberships: [] })).added).toBe(0)
+    expect((await getUserDataSnapshot()).words.map(w => w.id)).toEqual([retained.id])
+    expect(merged.words[0].mergedWordIds).toEqual([copy.id])
+    expect((await exportVocabularyPack()).words[0]).not.toHaveProperty('mergedWordIds')
+    await importVocabularyPack({ version: 1, kind: 'vocabulary-pack', exportedAt: timestamp,
+      words: [word({ id: 'outsider', expression: 'office', senseKey: 'office',
+        mergedWordIds: [retained.id] })], lists: [], memberships: [] })
+    expect(await (await getDatabase()).get('words', 'outsider')).not.toHaveProperty('mergedWordIds')
+  })
+
+  it('leaves a legacy track untouched when its ID equals a projected destination ID', async () => {
+    const retained = word()
+    const copy = word({ id: 'copy', source: 'custom' })
+    const other = word({ id: 'other', zhGloss: '别的词' })
+    const collision = track({ itemId: other.id, id: `${retained.id}:productive`, reps: 7 })
+    const learned = track({ itemId: copy.id, id: 'legacy-copy', type: 'productive', reps: 4 })
+    await writeBatch({ words: [retained, copy, other], tracks: [learned, collision],
+      attempts: [attempt({ itemId: copy.id, trackId: learned.id, trackType: 'productive', trackBefore: learned })] })
+    await mergeVocabularyCopies(retained, copy)
+    const after = await getUserDataSnapshot()
+    expect(after.tracks).toContainEqual(collision)
+    const moved = after.tracks.find(t => t.itemId === retained.id)!
+    expect(moved).toMatchObject({ type: 'productive', reps: 4 })
+    expect(after.attempts[0].trackId).toBe(moved.id)
+  })
+
+  it('keeps a different meaning and rejects a duplicate preview that changed on another tab', async () => {
+    const kept = word()
+    const copy = word({ id: 'copy', source: 'custom' })
+    await writeBatch({ words: [kept, { ...copy, zhGloss: '资源' }] })
+    await expect(mergeVocabularyCopies(kept, copy)).rejects.toThrow()
+    expect((await getUserDataSnapshot()).words).toHaveLength(2)
   })
 
   it('can start concurrent reads while the previous connection is closing', async () => {

@@ -63,6 +63,7 @@ interface FailedSave {
 interface StudySessionProps {
   mode: 'core' | 'extension'
   initialTasks: SessionTask[]
+  cycleDay?: number
   items: VocabularyItem[]
   tracks: LearningTrack[]
   usableThisWeek: number
@@ -102,7 +103,7 @@ interface StudySessionProps {
 type Submission = Pick<RateDetail, 'answer' | 'hintLevel' | 'responseMs' | 'reviewedAt' | 'attemptId' | 'promptId' | 'promptType'>
 
 export function StudySession({
-  mode, initialTasks, items, tracks, usableThisWeek, learningStats,
+  mode, initialTasks, cycleDay, items, tracks, usableThisWeek, learningStats,
   sessionId: suppliedSessionId,
   timeEntries, onSaveTime, onDayChange, canVerifySentence = false,
   speechAccent = 'uk', onSpeechAccentChange, evaluate, resolveHint, ensureUsageItem,
@@ -363,6 +364,10 @@ export function StudySession({
 
   async function runEvaluation(reveal: boolean, verifySentence = false) {
     if (!task || !item || grading || hinting || ensuringUsage || savingRef.current || paused || timer.error) return
+    if (cycleDay === 3 && task.isNew && !verifySentence && onDayChange && localStudyDate() !== sessionDay) {
+      await rebuildSession('day')
+      return
+    }
     if (task.trackType === 'usage' && item.usagePrompts.length === 0) return
     const frozen = verifySentence ? submission.current : freezeSubmission(reveal)
     if (!frozen) return
@@ -449,7 +454,7 @@ export function StudySession({
     return (
       <div className="study-overlay complete-overlay"><div className="completion-card">
         <h1>已进入新的一天</h1>
-        <p>当前题已保存，将按今天的复习任务与新词额度重新安排学习。</p>
+        <p>将按今天的复习任务与新词额度重新安排学习。</p>
         {rebuildError && <p role="alert">{rebuildError}</p>}
         {timer.error && <p role="alert">学习时间未保存：{timer.error}</p>}
         <button className="primary-button" disabled={flushingExit} onClick={() => void rebuildSession('day')} type="button">{flushingExit ? '正在安排…' : '重新安排今日学习'}</button>

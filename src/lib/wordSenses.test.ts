@@ -3,7 +3,7 @@ import type { DictionaryResult, VocabularyItem, Word } from '../domain/types'
 import { clearDatabase, closeDatabase, getUserDataSnapshot, hydrateWord, initializeDatabase, writeBatch } from './db'
 import { exportBackup, importBackup } from './backup'
 import { createInitialTracks } from './scheduler'
-import { applyBundledDictionarySenses, dictionarySenseKey, groupWordsByExpression, saveDictionarySenses } from './wordSenses'
+import { applyBundledDictionarySenses, dictionarySenseKey, groupWordsByExpression, saveDictionarySenses, savePastedVocabulary } from './wordSenses'
 
 const now = '2026-10-08T00:00:00.000Z'
 const result: DictionaryResult = {
@@ -28,6 +28,24 @@ function oldWord(overrides: Partial<Word> = {}): Word {
 describe('word senses', () => {
   beforeEach(async () => { await clearDatabase(); await initializeDatabase() })
   afterEach(async () => { await closeDatabase() })
+
+  it('imports 220 bilingual records atomically and skips all 220 on a repeated paste', async () => {
+    const rows = Array.from({ length: 220 }, (_, i) => ({ expression: `rental term ${i}`, zhGloss: `租借术语 ${i}` }))
+    const transactions = vi.spyOn(IDBDatabase.prototype, 'transaction')
+    const scan = vi.spyOn(IDBObjectStore.prototype, 'getAll')
+    try {
+      const first = await savePastedVocabulary(rows, 'business', false)
+      expect(first).toMatchObject({ added: 220, skipped: 0 })
+      expect(first.pending).toHaveLength(220)
+      const second = await savePastedVocabulary(rows, 'business', false)
+      expect(second).toMatchObject({ added: 0, skipped: 220, pending: [] })
+      expect(transactions.mock.calls.filter(([, mode]) => mode === 'readwrite')).toHaveLength(2)
+      expect(scan).toHaveBeenCalledTimes(2)
+    } finally { transactions.mockRestore(); scan.mockRestore() }
+    const snapshot = await getUserDataSnapshot()
+    expect(snapshot.words).toHaveLength(220)
+    expect(snapshot.vocabulary.every(word => word.status === 'active' && word.listSlugs.includes('my-vocabulary'))).toBe(true)
+  })
 
   it('reports an interrupted sense write without replaying it or committing any of its stores', async () => {
     const put = IDBObjectStore.prototype.put

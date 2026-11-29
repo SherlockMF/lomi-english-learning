@@ -327,6 +327,7 @@ export interface DailyPlanInput {
 export interface DailyPlan {
   tasks: SessionTask[]
   localDate: string
+  cycleDay: number
   dailyMinutes: number
   usedMs: number
   remainingMs: number
@@ -351,6 +352,49 @@ export function getAdaptiveNewItemTarget(
   _now: SchedulerDate = new Date(),
 ) {
   return Math.min(100, Math.max(0, Math.floor(settings.newItemsPerDay)))
+}
+
+/** Replay the dates of saved vocabulary practice; unused calendar dates never advance a cycle. */
+function vocabularyCycle(attempts: ReviewAttempt[], today: string,
+  reviewTracks: ReadonlyMap<string, LearningTrack>, retiredOn: ReadonlyMap<string, string>) {
+  const days = new Map<string, Set<string>>([[today, new Set()]])
+  const firstDay = new Map<string, string>()
+  for (const attempt of attempts) {
+    const day = localDateKey(new Date(attempt.reviewedAt))
+    let practiced = days.get(day)
+    if (!practiced) days.set(day, practiced = new Set())
+    practiced.add(attempt.itemId)
+    const first = firstDay.get(attempt.itemId)
+    if (!first || day < first) firstDay.set(attempt.itemId, day)
+  }
+
+  let dayNumber = 0
+  const pending = new Set<string>()
+  for (const day of [...days.keys()].sort()) {
+    const practiced = days.get(day)!
+    const introduced = [...practiced].filter(id => firstDay.get(id) === day)
+    // A word marked known or paused on the last review day still occupies that day.
+    for (const id of pending) {
+      const retired = retiredOn.get(id)
+      if (retired && retired < day) pending.delete(id)
+    }
+    // Before review cycles existed, a fourth day could already have introduced new words.
+    if (dayNumber >= 3 && (pending.size === 0 || introduced.length > 0)) {
+      dayNumber = 0
+      pending.clear()
+    }
+    dayNumber = Math.min(4, dayNumber + 1)
+    if (dayNumber === 4) {
+      for (const id of pending) {
+        if (practiced.has(id) || retiredOn.get(id) === day) pending.delete(id)
+      }
+    } else {
+      for (const id of introduced) {
+        if (reviewTracks.has(id) || (retiredOn.get(id) ?? '') > day) pending.add(id)
+      }
+    }
+  }
+  return { day: dayNumber, pending }
 }
 
 /** A single projection for both Today and session start, based only on saved facts. */
@@ -393,6 +437,30 @@ export function buildDailyPlan(input: DailyPlanInput): DailyPlan {
     return track.type !== 'receptive' || !item || (senseCounts.get(expressionKey(item.expression)) ?? 0) < 2
       || Boolean(recallContext(item))
   })
+  const reviewTracks = new Map<string, LearningTrack>()
+  for (const track of eligibleTracks) {
+    if (activeItems.has(track.itemId) && track.unlocked && isCoreTrack(track)
+      && (!reviewTracks.has(track.itemId) || track.type === 'productive')) reviewTracks.set(track.itemId, track)
+  }
+  const retiredOn = new Map<string, string>()
+  for (const item of items) {
+    const retired = item.knownAt ?? (item.status === 'paused' ? item.updatedAt : undefined)
+    const at = dateValue(retired, Infinity)
+    if (at <= nowValue) retiredOn.set(item.id, localDateKey(new Date(at)))
+  }
+  const cycle = vocabularyCycle(validAttempts, localDate, reviewTracks, retiredOn)
+  if (cycle.day === 4) {
+    const tasks = [...cycle.pending].map(id => ({
+      ...trackCandidate(reviewTracks.get(id)!, activeItems.get(id)!, 0, 'core', nowValue).task, isNew: false,
+    }))
+    return {
+      tasks, localDate, cycleDay: 4, dailyMinutes, usedMs, remainingMs,
+      estimatedMinutes: tasks.length * CORE_TASK_MINUTES, newItemCount: 0, reviewItemCount: tasks.length,
+      reviewTaskCount: tasks.length, usageTaskCount: 0, totalTasks: tasks.length,
+      introducedToday: introduced, remainingNewItems: 0, overflowDueCount: 0,
+      reasons: ['每完成三个学习日，集中复习这三天首次学过的表达。每个义项安排一次，未完成的下次继续。'],
+    }
+  }
   const due = eligibleTracks.filter((track) => {
     if (!activeItems.has(track.itemId) || !track.unlocked || freshIds.has(track.itemId)) return false
     if (track.type === 'usage' && activeItems.get(track.itemId)!.usagePrompts.length === 0) return false
@@ -440,7 +508,7 @@ export function buildDailyPlan(input: DailyPlanInput): DailyPlan {
   if (newItems.length < remainingNewItems) reasons.push('可学的新表达不足，按现有内容安排，不为凑足数量重复出题。')
   if (tasks.length === 0 && remainingNewItems === 0) reasons.push('当前没有到期或未完成的练习。')
   return {
-    tasks, localDate, dailyMinutes, usedMs, remainingMs, estimatedMinutes,
+    tasks, localDate, cycleDay: cycle.day, dailyMinutes, usedMs, remainingMs, estimatedMinutes,
     newItemCount: newItems.length,
     reviewItemCount: new Set(tasks.filter((task) => !task.isNew).map((task) => task.itemId)).size,
     reviewTaskCount: tasks.filter((task) => !task.isNew && task.trackType !== 'usage').length,

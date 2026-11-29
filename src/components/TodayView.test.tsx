@@ -8,7 +8,7 @@ afterEach(cleanup)
 
 it('renders the actual plan counts and elapsed time without a time limit', () => {
   const plan = {
-    tasks: [], localDate: '2026-09-10', dailyMinutes: 20, usedMs: 900_000,
+    tasks: [], cycleDay: 1, localDate: '2026-09-10', dailyMinutes: 20, usedMs: 900_000,
     remainingMs: 300_000, estimatedMinutes: 2.75, newItemCount: 0,
     reviewItemCount: 2, reviewTaskCount: 1, usageTaskCount: 1, totalTasks: 2,
     introducedToday: 5, remainingNewItems: 0, overflowDueCount: 4,
@@ -29,4 +29,23 @@ it('renders the actual plan counts and elapsed time without a time limit', () =>
   expect(screen.getByText('今日新表达上限已用完。')).toBeInTheDocument()
   expect(screen.getByText('仍有 4 道到期练习未安排')).toBeInTheDocument()
   expect(screen.queryByText(/谨慎增加/)).not.toBeInTheDocument()
+})
+
+it('shows the remaining review count and keeps the review-day completion visible', () => {
+  const plan: DailyPlan = {
+    tasks: [], cycleDay: 4, localDate: '2026-09-10', dailyMinutes: 20, usedMs: 0,
+    remainingMs: 0, estimatedMinutes: 1.5, newItemCount: 0, reviewItemCount: 2, reviewTaskCount: 2,
+    usageTaskCount: 0, totalTasks: 2, introducedToday: 0, remainingNewItems: 0, overflowDueCount: 0, reasons: [],
+  }
+  const props = { now: new Date(), tracks: [], mapProgress: { started: 2, usable: 2, total: 2 }, recentWords: [],
+    onStart: vi.fn(), stats: { evidenceByItemId: new Map(), introducedToday: 0, practicedItems: 2, taskCount: 2,
+      attemptCount: 2, activeMs: 0, recallCount: 2, retainedCount: 0, applicationCount: 0,
+      delayedRecall: { total: 0, correct: 0, rate: null } } }
+  const { rerender } = render(<TodayView {...props} plan={plan} />)
+  expect(screen.getByRole('heading', { name: '今日集中复习' })).toBeVisible()
+  expect(screen.getByText(/还有 2 个表达待复习/)).toBeVisible()
+  expect(screen.getByRole('button', { name: '开始集中复习' })).toBeEnabled()
+  rerender(<TodayView {...props} plan={{ ...plan, reviewItemCount: 0, reviewTaskCount: 0, totalTasks: 0 }} />)
+  expect(screen.getByText('本轮集中复习已完成，下个学习日开始新一轮。')).toBeVisible()
+  expect(screen.queryByRole('button', { name: '再学一组' })).not.toBeInTheDocument()
 })

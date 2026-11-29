@@ -1,4 +1,5 @@
 import type { DictionaryResult, SystemListSlug } from '../domain/types'
+import workGlossary from '../../data/shared-power-bank/vocabulary.tsv?raw'
 import { expressionKey } from './text'
 
 export type ImportCategory = SystemListSlug | 'auto'
@@ -20,6 +21,7 @@ export interface VocabularyImportSummary {
   sensesAdded: number
   failed: Array<{ row: VocabularyImportRow; message: string }>
   enrichmentFailed: VocabularyImportRow[]
+  incompleteExisting?: VocabularyImportRow[]
   warnings: string[]
 }
 
@@ -124,6 +126,8 @@ const partKey = (value: string) => {
   return ({ n: 'noun', v: 'verb', adj: 'adjective', adv: 'adverb', prep: 'preposition' } as Record<string, string>)[key] ?? key
 }
 
+const workPhrases = new Map(parseVocabularyImport(workGlossary).rows.map(row => [expressionKey(row.expression), row]))
+
 export async function prepareVocabularyImportRow(
   row: VocabularyImportRow,
   lookup: (expression: string) => Promise<DictionaryResult>,
@@ -133,7 +137,15 @@ export async function prepareVocabularyImportRow(
   let warning: string | undefined
   let enrichmentFailed = false
   try {
-    result = await lookup(row.expression)
+    const bundled = workPhrases.get(expressionKey(row.expression))
+    if (bundled && (!row.zhGloss || expressionKey(row.zhGloss) === expressionKey(bundled.zhGloss))
+      && (!row.partOfSpeech || partKey(row.partOfSpeech) === partKey(bundled.partOfSpeech || ''))
+      && (!row.enDefinition || expressionKey(row.enDefinition) === expressionKey(bundled.enDefinition || ''))) {
+      result = { query: row.expression, word: bundled.expression, fetchedAt: new Date().toISOString(), meanings: [{
+        zhGloss: bundled.zhGloss, partOfSpeech: bundled.partOfSpeech || 'expression', definition: bundled.enDefinition || '',
+        example: bundled.exampleEn, exampleZh: bundled.exampleZh, synonyms: [],
+      }] }
+    } else result = await lookup(row.expression)
     if (!result.word.trim() || !result.meanings.some((meaning) => meaning.zhGloss?.trim() || meaning.definition.trim())) throw new Error('词典未返回可保存的词义。')
   } catch (error) {
     if (!row.zhGloss) throw error
@@ -179,6 +191,6 @@ CSV 字段含逗号时用双引号包围，字段内的双引号写成两个双�
 
 自动保存词典返回的全部义项。纯英文默认训练首个有中文的义项；提供中文时训练对应义项，其余新增义项暂停，可在词库详情开启。来源不保证穷尽全部用法。
 重复添加保留已有分类、训练状态、已会和进度；不会把已有暂停义项自动恢复。
-补全仅在点击添加时查询现有词典，优先使用本地缓存。纯英文补全失败会保留待重试内容；已有中文可直接保存并提示补全失败。
-本次导入结果中的失败词条可点击「重试失败词条」单独补全，无需整批重新粘贴；重试列表仅在当前添加页保留。
+补全仅在点击添加时查询现有词典，优先使用内置工作词汇和本地缓存。已有中文会先保存，其他资料在后台补全。纯英文查询失败会保留待重试内容。
+本次结果中可重试保存或词典补全，无需重新粘贴。离开添加页后可以继续学习，返回时可查看补全结果。
 这里是粘贴文本格式；完整词库 JSON 文件请到设置中的词库导入入口。`

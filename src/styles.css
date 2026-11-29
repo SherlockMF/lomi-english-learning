@@ -2655,6 +2655,9 @@ p {
 .study-library { padding: 16px; }
 .study-library h2 { font-size: 17px; }
 .study-library-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.duplicate-group { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 12px; overflow-wrap: anywhere; }
+.duplicate-group p { line-height: 1.6; margin: 8px 0; }
+.duplicate-group select { max-width: 100%; }
 .study-category-picker { display: grid; gap: 12px; margin-top: 16px; }
 .study-category-options legend { margin-bottom: 8px; font-weight: 650; }
 .study-category-options > div { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 108px), 1fr)); gap: 6px; }

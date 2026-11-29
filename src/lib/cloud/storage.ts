@@ -1,7 +1,8 @@
 import type { StoreNames } from 'idb'
+import type { LearningTrack } from '../../domain/types'
 import { getRawDatabase, type RecallEnglishDatabase } from '../db'
-import { COLLECTION_STORES, cloudRecordId, type CloudChange, type CloudData } from './types'
-import { mergeCloudRecord } from './merge'
+import { COLLECTION_STORES, cloudRecordId, type CloudChange, type CloudData, type QueueEntry } from './types'
+import { mergeCloudRecord, sameCloudData } from './merge'
 import { unlockEligibleUsageTracks } from '../scheduler'
 
 export async function readCloudState() {
@@ -70,6 +71,57 @@ export async function applyCloudChanges(changes: CloudChange[], revision: number
   await tx.done
 }
 
+/** A review on another device can race a confirmed merge of the card it references. */
+async function reconcileMergedReviews(state: Awaited<ReturnType<typeof readCloudState>>) {
+  const candidates = state.queue.filter(entry => entry.collection === 'tracks' && state.remote.has(entry.id)
+    && (entry.data === null) !== (state.remote.get(entry.id) === null)
+    && (entry.data !== null || !sameCloudData(entry.base, state.remote.get(entry.id))))
+  if (!candidates.length) return false
+  const database = await getRawDatabase()
+  const tx = database.transaction(['words', 'tracks', 'attempts', 'cloudQueue'], 'readwrite')
+  const queue = tx.objectStore('cloudQueue')
+  const tracks = tx.objectStore('tracks')
+  const attempts = tx.objectStore('attempts')
+  const keepers = new Map((await tx.objectStore('words').getAll())
+    .flatMap(word => (word.mergedWordIds ?? []).map(id => [id, word.id] as const)))
+  let changed = false
+  async function update(collection: 'attempts' | 'tracks', data: CloudData) {
+    const key = String(data.id)
+    const id = cloudRecordId(collection, key)
+    const pending = await queue.get(id)
+    const entry: QueueEntry = { id, collection, key, data, nonce: crypto.randomUUID(),
+      base: pending ? pending.base : state.remote.get(id) ?? null }
+    await queue.put(entry)
+  }
+  for (const entry of candidates) {
+    const remote = state.remote.get(entry.id) ?? null
+    const source = (entry.data ?? remote) as unknown as LearningTrack
+    const keep = keepers.get(source.itemId)
+    if (!keep || (await queue.get(entry.id))?.nonce !== entry.nonce) continue
+    const target = (await tracks.index('by-item').getAll(keep)).find(track => track.type === source.type)
+    const late = await attempts.index('by-track').getAll(source.id)
+    // Only resolve a scheduling update fully accounted for by these saved answers.
+    if (!target || !late.length || source.reps - Number(entry.base?.reps ?? 0) !== late.length) continue
+    const latest = (source.lastReview ?? '') > (target.lastReview ?? '') ? source : target
+    const merged: LearningTrack = { ...latest, id: target.id, itemId: keep, reps: target.reps + late.length,
+      lapses: target.lapses + Math.max(0, source.lapses - Number(entry.base?.lapses ?? 0)) }
+    await Promise.all(late.map(async attempt => {
+      const moved = { ...attempt, itemId: keep, trackId: target.id, ...(attempt.trackBefore
+        && { trackBefore: { ...attempt.trackBefore, itemId: keep, id: target.id } }) }
+      await attempts.put(moved)
+      await update('attempts', moved)
+    }))
+    await tracks.put(merged)
+    await update('tracks', { ...merged })
+    await tracks.delete(source.id)
+    if (remote) await queue.put({ ...entry, data: null, base: remote, nonce: crypto.randomUUID() })
+    else await queue.delete(entry.id)
+    changed = true
+  }
+  await tx.done
+  return changed
+}
+
 export async function resolveCloudConflict(id: string, nonce: string, remote: CloudData | null, keepLocal: boolean) {
   const database = await getRawDatabase()
   const stores: StoreNames<RecallEnglishDatabase>[] = [...Object.values(COLLECTION_STORES), 'cloudQueue']
@@ -87,7 +139,9 @@ export async function resolveCloudConflict(id: string, nonce: string, remote: Cl
 }
 
 export async function ensureCloudDependencies() {
-  const state = await readCloudState()
+  let state = await readCloudState()
+  const movedReviews = await reconcileMergedReviews(state)
+  if (movedReviews) state = await readCloudState()
   const database = await getRawDatabase()
   const tx = database.transaction(['words', 'tracks', 'vocabularyLists', 'cloudQueue'], 'readwrite')
   const queue = tx.objectStore('cloudQueue')
@@ -112,6 +166,7 @@ export async function ensureCloudDependencies() {
     }
   }
   await tx.done
+  return movedReviews
 }
 
 export async function restoreCloudCache() {

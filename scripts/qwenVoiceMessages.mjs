@@ -1,9 +1,13 @@
+import { URL as NodeURL } from 'node:url'
+import { readFileSync } from 'node:fs'
 import WebSocket from 'ws'
 import { randomUUID, createHash } from 'node:crypto'
 
 const MAX_AUDIO = 16000 * 2 * 60
+// Fixed mono 16-bit / 16 kHz cue: “Please start our conversation.”
+const OPENING_PCM = readFileSync(new NodeURL('./voice-opening.wav', import.meta.url)).subarray(44)
 const MAX_REPLY = 24000 * 2 * 90
-const MAX_BODY = Math.ceil(MAX_AUDIO * 4 / 3) + 4096
+const MAX_BODY = Math.ceil(MAX_AUDIO * 4 / 3) + 8192
 
 function json(res, status, value) {
   if (res.destroyed || res.writableEnded) return
@@ -102,7 +106,7 @@ export function createVoiceMessageHandler({ connect = (url, options) => new WebS
       if (event.type === 'input_audio_buffer.committed' && !turn.committed) {
         turn.committed = true; turn.itemId = event.item_id
         send(session, { type: 'response.create' })
-      } else if (event.type === 'conversation.item.input_audio_transcription.completed' && event.item_id === turn.itemId) {
+      } else if (event.type === 'conversation.item.input_audio_transcription.completed' && !turn.opening && event.item_id === turn.itemId) {
         turn.userText = typeof event.transcript === 'string' ? event.transcript.slice(0, 10000) : ''
         turn.transcribed = true; finishTurn(session)
       } else if (event.type === 'conversation.item.input_audio_transcription.failed' && event.item_id === turn.itemId) {
@@ -195,8 +199,11 @@ export function createVoiceMessageHandler({ connect = (url, options) => new WebS
     try {
       const value = await body(req, MAX_BODY)
       if (session.closed) { failure(res, 410, '语音消息会话已结束，请重新开始。'); return true }
-      if (!value || typeof value.id !== 'string' || !/^[a-z\d_-]{1,80}$/i.test(value.id) || typeof value.audio !== 'string' || value.audio.length % 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value.audio)) { failure(res, 400, '语音消息格式无效。'); return true }
-      const pcm = Buffer.from(value.audio, 'base64')
+      const opening = value?.opening === true && value.id === 'opening' && value.audio === undefined
+      if (!value || typeof value.id !== 'string' || !/^[a-z\d_-]{1,80}$/i.test(value.id)) { failure(res, 400, '语音消息编号无效。'); return true }
+      if (!opening && (value.id === 'opening' || typeof value.audio !== 'string' || value.audio.length % 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value.audio))) { failure(res, 400, '语音消息格式无效。'); return true }
+      if (value.instructions !== undefined && (typeof value.instructions !== 'string' || value.instructions.length > 6000)) { failure(res, 400, '练习场景信息无效。'); return true }
+      const pcm = opening ? OPENING_PCM : Buffer.from(value.audio, 'base64')
       if (pcm.length < 32000 || pcm.length > MAX_AUDIO || pcm.length % 2) { failure(res, 400, '请录制 1—60 秒的语音。'); return true }
       const hash = createHash('sha256').update(pcm).digest('hex')
       if (session.seen.has(value.id)) {
@@ -206,9 +213,10 @@ export function createVoiceMessageHandler({ connect = (url, options) => new WebS
         else failure(res, 409, '这条录音已处理，请勿重复发送。')
         return true
       }
+      if (opening && session.seen.size) { failure(res, 409, '本次练习已开始。'); return true }
       if (session.current) { failure(res, 409, 'AI 正在回复，请稍后发送下一条。'); return true }
       if (session.reserving) { failure(res, 409, '消息正在提交，请稍后重试。'); return true }
-      if (production) {
+      if (production && !opening) {
         session.reserving = true
         try {
           const hex = createHash('sha256').update(`${owner}/${session.id}/${value.id}`).digest('hex')
@@ -224,7 +232,7 @@ export function createVoiceMessageHandler({ connect = (url, options) => new WebS
         } finally { session.reserving = false }
       }
       session.seen.set(value.id, hash)
-      const turn = { id: value.id, hash, chunks: [], bytes: 0, userText: '', text: '' }
+      const turn = { id: value.id, hash, opening, transcribed: opening, chunks: [], bytes: 0, userText: '', text: '' }
       turn.promise = new Promise((resolve, reject) => {
         turn.resolve = resolve
         turn.reject = (error) => { clearTimeout(turn.timeout); clearTimeout(turn.transcriptionTimeout); reject(error) }
@@ -235,6 +243,10 @@ export function createVoiceMessageHandler({ connect = (url, options) => new WebS
       session.current = turn
       turn.timeout = setTimeout(() => dispose(session, 'AI 语音回复超时，请重新开始练习。'), 45000)
       turn.timeout.unref()
+      if (value.instructions && value.instructions !== session.instructions) {
+        session.instructions = value.instructions
+        send(session, { type: 'session.update', session: { instructions: session.instructions } })
+      }
       for (let offset = 0; offset < pcm.length; offset += 3200) send(session, { type: 'input_audio_buffer.append', audio: pcm.subarray(offset, offset + 3200).toString('base64') })
       send(session, { type: 'input_audio_buffer.commit' })
       json(res, 200, await turn.promise)

@@ -27,7 +27,7 @@ async function start() {
   directory = mkdtempSync(join(tmpdir(), 'engstudy-share-test-'))
   mkdirSync(join(directory, 'app'))
   writeFileSync(join(directory, 'app', 'index.html'), '<h1>Recall test</h1>')
-  for (const name of ['shareLocalServer.mjs', 'qwenVoiceServer.mjs', 'qwenVoiceMessages.mjs']) {
+  for (const name of ['shareLocalServer.mjs', 'qwenVoiceServer.mjs', 'qwenVoiceMessages.mjs', 'voice-opening.wav']) {
     cpSync(resolve('scripts', name), join(directory, name === 'shareLocalServer.mjs' ? 'server.mjs' : name))
   }
   cpSync(resolve('node_modules/ws'), join(directory, 'node_modules/ws'), { recursive: true })

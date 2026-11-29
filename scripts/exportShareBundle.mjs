@@ -58,6 +58,7 @@ if (!existsSync(shareServerSrc)) throw new Error('scripts/shareLocalServer.mjs m
 cpSync(shareServerSrc, join(stageRoot, 'server.mjs'))
 cpSync(join(root, 'scripts', 'qwenVoiceServer.mjs'), join(stageRoot, 'qwenVoiceServer.mjs'))
 cpSync(join(root, 'scripts', 'qwenVoiceMessages.mjs'), join(stageRoot, 'qwenVoiceMessages.mjs'))
+cpSync(join(root, 'scripts', 'voice-opening.wav'), join(stageRoot, 'voice-opening.wav'))
 cpSync(join(root, 'node_modules', 'ws'), join(stageRoot, 'node_modules', 'ws'), { recursive: true })
 cpSync(join(root, '.env.example'), join(stageRoot, '.env.example'))
 

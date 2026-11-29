@@ -551,6 +551,21 @@ describe('StudySession', () => {
     expect(screen.getByRole('button', { name: '这个词已会，跳过' }).closest('.recall-card')).not.toBeNull()
   })
 
+  it('rebuilds before introducing a stale new word after the third learning day', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 8, 10, 23, 59, 59))
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true)
+    const onDayChange = vi.fn().mockResolvedValue(true)
+    const evaluate = vi.fn(() => ({ rating: 'good' as const, matched: true }))
+    render(<StudySession cycleDay={3} initialTasks={[task]} items={[item]} tracks={[track]} mode="core"
+      usableThisWeek={0} onDayChange={onDayChange} evaluate={evaluate} onRate={vi.fn()} onExit={vi.fn()} onFinish={vi.fn()} />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    fireEvent.change(screen.getByLabelText('你记得的中文意思'), { target: { value: '现金流' } })
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: /提交回忆/ })))
+    expect(onDayChange).toHaveBeenCalledOnce()
+    expect(evaluate).not.toHaveBeenCalled()
+  })
+
   it('keeps an unsuccessful day rebuild retryable and never starts the old next card', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date(2026, 8, 10, 23, 59, 59))
