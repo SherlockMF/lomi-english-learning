@@ -106,6 +106,7 @@ const VoicePractice = lazy(() => import('./components/VoicePractice').then(modul
 const OnboardingDialog = lazy(() => import('./components/OnboardingDialog').then(module => ({ default: module.OnboardingDialog })))
 const MembershipPlans = lazy(() => import('./components/MembershipPlans').then(module => ({ default: module.MembershipPlans })))
 const pageFallback = <p role="status">正在打开页面…</p>
+const ListeningQuiz = lazy(() => import('./components/ListeningQuiz').then(module => ({ default: module.ListeningQuiz })))
 const studyFallback = <div className="study-overlay" role="status">正在准备训练…</div>
 const settingsFallback = <div className="dialog-backdrop" role="status">正在打开设置…</div>
 
@@ -132,6 +133,7 @@ function App({ onReady, onBusyChange, onRequestLogin, initialTab = 'today', onTa
   const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS)
   const [session, setSession] = useState<ActiveSession | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [listeningOpen, setListeningOpen] = useState(false)
   const [onboardingOpen, setOnboardingOpen] = useState(false)
   const [onboardingDismissed, setOnboardingDismissed] = useState(false)
   const [showVocabularyNotice, setShowVocabularyNotice] = useState(false)
@@ -175,7 +177,7 @@ function App({ onReady, onBusyChange, onRequestLogin, initialTab = 'today', onTa
     return () => window.removeEventListener('recall-cloud-data-applied', refresh)
   }, [refreshData, preview])
   useEffect(() => { if (!loading && !loadError) onReady?.() }, [loading, loadError, onReady])
-  useEffect(() => { onBusyChange?.(Boolean(session || settingsOpen || onboardingOpen)) }, [session, settingsOpen, onboardingOpen, onBusyChange])
+  useEffect(() => { onBusyChange?.(Boolean(session || settingsOpen || onboardingOpen || listeningOpen)) }, [session, settingsOpen, onboardingOpen, listeningOpen, onBusyChange])
 
   const syncDictionaryContent = useCallback(async () => {
     setDictionaryBusy(true)
@@ -807,6 +809,7 @@ function App({ onReady, onBusyChange, onRequestLogin, initialTab = 'today', onTa
       <AppShell
         activeTab={tab}
         onChangeTab={(nextTab) => {
+          setListeningOpen(false)
           setTab(nextTab)
           onTabChange?.(nextTab)
           window.scrollTo({ top: 0, behavior: 'smooth' })
@@ -836,7 +839,7 @@ function App({ onReady, onBusyChange, onRequestLogin, initialTab = 'today', onTa
           </div>
         </section>}
         <Suspense fallback={pageFallback}>
-        {tab === 'today' && dataReady && !preserveVocabulary && !settings.onboardingCompletedAt && !hasLearningHistory && !onboardingOpen && !settingsOpen && !session && (
+        {tab === 'today' && !listeningOpen && dataReady && !preserveVocabulary && !settings.onboardingCompletedAt && !hasLearningHistory && !onboardingOpen && !settingsOpen && !session && (
           preview || onboardingDismissed
             ? <section className="panel onboarding-welcome">
                 <div><h2>选择你的学习词库</h2><p>选好方向，从最多 3 个表达开始。</p></div>
@@ -844,13 +847,21 @@ function App({ onReady, onBusyChange, onRequestLogin, initialTab = 'today', onTa
               </section>
             : <OnboardingDialog embedded settings={settings} onComplete={completeOnboarding} onClose={() => setOnboardingDismissed(true)} />
         )}
-        {tab === 'today' && (
+        {tab === 'today' && listeningOpen && <ListeningQuiz items={items} attempts={attempts} evidence={stats.evidenceByItemId}
+          now={now} accent={settings.speechAccent} onExit={() => setListeningOpen(false)} />}
+        {tab === 'today' && !listeningOpen && (
           <TodayView
             plan={dailyPlan}
             stats={stats}
             mapProgress={mapProgress}
             now={now}
             onStart={() => startSession()}
+            onListen={dataReady ? () => {
+              if (onRequestLogin) { onRequestLogin(); return }
+              setNow(new Date())
+              setListeningOpen(true)
+              window.scrollTo({ top: 0 })
+            } : undefined}
             onStartExtra={session ? undefined : onStartExtra}
             recentWords={recentWords}
             tracks={learningTrackSnapshots}

@@ -39,6 +39,17 @@ describe('App integration', () => {
     vi.restoreAllMocks()
   })
 
+  it('opens the listening quiz from Today and returns to the study plan', async () => {
+    await initializeDatabase(handcraftedSeedWords, handcraftedSeedMemberships, undefined,
+      { ...DEFAULT_SETTINGS, dictionaryContentRevision: DICTIONARY_CONTENT_REVISION })
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(await screen.findByRole('button', { name: '进入听音测验' }))
+    expect(await screen.findByRole('heading', { name: '暂无可测词' })).toBeVisible()
+    await user.click(screen.getByRole('button', { name: '返回今日' }))
+    expect(screen.getByRole('button', { name: '进入听音测验' })).toBeVisible()
+  })
+
   it('corrects a revealed word in place and uses the saved answers when study resumes', async () => {
     const word = {
       ...handcraftedSeedWords[0], id: 'work-agreement', expression: 'placement agreement', lemma: 'placement agreement',

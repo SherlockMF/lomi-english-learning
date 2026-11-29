@@ -13,6 +13,7 @@ interface TodayViewProps {
   recentWords: { expression: string; zhGloss: string; stage: string }[]
   onStart: () => void
   onStartExtra?: () => void
+  onListen?: () => void
 }
 
 export function TodayView({
@@ -24,6 +25,7 @@ export function TodayView({
   recentWords,
   onStart,
   onStartExtra,
+  onListen,
 }: TodayViewProps) {
   const noHintRate = stats.delayedRecall.rate === null ? null : Math.round(stats.delayedRecall.rate * 100)
   const usedMinutes = Math.round(plan.usedMs / 6000) / 10
@@ -96,6 +98,11 @@ export function TodayView({
           <div className="orbit-dot two" />
         </div>
       </section>
+
+      {onListen && <section className="panel onboarding-welcome">
+        <div><h2>听音辨义</h2><p>从看词答对过的表达里抽最多 10 个，只听发音，写出中文。</p></div>
+        <button className="secondary-button" type="button" onClick={onListen}>进入听音测验</button>
+      </section>}
 
       <section className="panel learning-outcome" aria-labelledby="outcome-title">
         <p className="eyebrow">ONE STEP AT A TIME</p><h2 id="outcome-title">今天的收获，下一步的方向</h2>

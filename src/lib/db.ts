@@ -12,6 +12,7 @@ import { isVocabularyLevel } from './studyDifficulty'
 import { trackDatabase } from './cloud/tracking'
 import type { CloudMeta, QueueEntry } from './cloud/types'
 import type { VoiceHistoryRecord } from './voice/history'
+import type { ListeningAttempt } from './listening'
 import { sameCloudData } from './cloud/merge'
 import {
   createInitialTracks,
@@ -43,9 +44,10 @@ import {
 } from '../domain/types'
 
 export const DATABASE_NAME = 'recall-english'
-export const DATABASE_VERSION = 5
+export const DATABASE_VERSION = 6
 
 export interface RecallEnglishDatabase extends DBSchema {
+  listeningAttempts: { key: string; value: ListeningAttempt }
   voiceHistory: { key: string; value: VoiceHistoryRecord | { id: string; deleted: true }; indexes: { 'by-created-at': string } }
   cloudQueue: { key: string; value: QueueEntry }
   cloudMeta: { key: string; value: CloudMeta }
@@ -458,6 +460,7 @@ class DatabaseSession {
         forget()
       },
       async upgrade(database, oldVersion, _newVersion, transaction) {
+        if (!database.objectStoreNames.contains('listeningAttempts')) database.createObjectStore('listeningAttempts', { keyPath: 'id' })
         if (!database.objectStoreNames.contains('cloudQueue')) database.createObjectStore('cloudQueue', { keyPath: 'id' })
         if (!database.objectStoreNames.contains('cloudMeta')) database.createObjectStore('cloudMeta', { keyPath: 'key' })
         if (oldVersion < 1) {
@@ -1230,10 +1233,11 @@ export async function replaceUserData(data: {
 export async function clearUserData(): Promise<void> {
   const database = await getDatabase()
   const transaction = database.transaction(
-    ['words', 'vocabularyLists', 'wordListItems', 'tracks', 'attempts', 'timeEntries', 'settings'],
+    ['words', 'vocabularyLists', 'wordListItems', 'tracks', 'attempts', 'timeEntries', 'settings', 'listeningAttempts'],
     'readwrite',
   )
   await Promise.all([
+    transaction.objectStore('listeningAttempts').clear(),
     transaction.objectStore('words').clear(),
     transaction.objectStore('vocabularyLists').clear(),
     transaction.objectStore('wordListItems').clear(),
@@ -1250,6 +1254,7 @@ export async function clearDatabase(): Promise<void> {
   const transaction = database.transaction(
     [
       'voiceHistory',
+      'listeningAttempts',
       'words',
       'vocabularyLists',
       'wordListItems',
@@ -1263,6 +1268,7 @@ export async function clearDatabase(): Promise<void> {
   )
   await Promise.all([
     transaction.objectStore('voiceHistory').clear(),
+    transaction.objectStore('listeningAttempts').clear(),
     transaction.objectStore('words').clear(),
     transaction.objectStore('vocabularyLists').clear(),
     transaction.objectStore('wordListItems').clear(),
